@@ -71,8 +71,8 @@ export async function handlePostNotification(request, env, context) {
       audience_type, JSON.stringify(audience_filter || {}), context.admin.id, 'sent', now, now, now
     ).run();
 
-    // Insert Recipients (Chunked to avoid SQLite parameter limits)
-    const chunkSize = 100;
+    // Insert Recipients (Chunked to strictly satisfy Cloudflare D1 100-param limit: 10 rows * 7 params = 70 params)
+    const chunkSize = 10;
     for (let i = 0; i < targetUsers.length; i += chunkSize) {
       const chunk = targetUsers.slice(i, i + chunkSize);
       let insertQuery = `INSERT INTO notification_recipients (id, notification_id, user_id, delivery_status, delivered_at, created_at, updated_at) VALUES `;

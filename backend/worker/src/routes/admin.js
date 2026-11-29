@@ -6,6 +6,7 @@ import {
   updateAdminOrderVendor, getDocumentAccessMetadata, getCommonManualBatches, validateImportOrders
 } from '../services/adminService.js';
 import { createVendor, getVendor, updateVendor, updateVendorStatus, resetVendorPassword, getVendorStats } from '../services/vendorManagementService.js';
+import { sendUnifiedNotification } from '../services/notificationService.js';
 
 export async function handleAdminGetPayments(request, env) {
   const url = new URL(request.url);
@@ -664,15 +665,19 @@ export async function handleAdminPostRefund(request, env, context) {
     `).bind(crypto.randomUUID(), context.admin.id, context.role || 'ADMIN', internalRefundId, JSON.stringify({ amount, status: 'processed', type: 'manual' }), Date.now()).run();
 
     // Notification for student
-    const notifyTitle = `Refund of ₹${amount} Processed`;
-    const notifyMsg = `A manual refund of ₹${amount} for order ${order.public_id} has been processed. Reason: ${reason}`;
-    
-    await env.DB.prepare(`
-      INSERT INTO notifications (id, student_id, type, title, message, related_order_id, related_refund_id, dedupe_key, created_at)
-      VALUES (?, ?, 'refund_processed', ?, ?, ?, ?, ?, ?)
-    `).bind(
-      crypto.randomUUID(), order.student_id, notifyTitle, notifyMsg, order.internal_id, internalRefundId, `refund_processed_${internalRefundId}`, Date.now()
-    ).run();
+    sendUnifiedNotification(env, {
+      studentId: order.student_id,
+      title: 'Refund Processed 💳',
+      body: `₹${amount} has been refunded for order #${order.public_id}. Reason: ${reason}`,
+      category: 'order_updates',
+      icon: 'CreditCard',
+      actionLabel: 'View Order',
+      actionUrl: `/app/orders/${order.public_id}`,
+      dedupeKey: `refund_processed_${internalRefundId}`,
+      relatedOrderId: order.public_id,
+      relatedRefundId: internalRefundId,
+      data: { orderId: order.public_id, refundId: internalRefundId, amount }
+    }).catch((e) => console.warn('[Refund Notif Error]:', e.message));
     
     // Revert referral qualification if this order was the qualifying order
     try {

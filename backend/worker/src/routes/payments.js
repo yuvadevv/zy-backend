@@ -2,6 +2,7 @@ import { errorResponse, successResponse } from '../utils/response.js';
 import { createPayment, getPaymentByOrderId, verifyDevelopmentPayment, markPaymentPaid } from '../services/paymentService.js';
 import { PaymentProvider } from '../services/paymentProvider.js';
 import { sendTransactionalPushToStudent } from './pushNotifications.js';
+import { sendUnifiedNotification } from '../services/notificationService.js';
 import { getDeliveryScheduleConfig, createOrderDeliverySnapshot } from '../services/deliveryScheduleService.js';
 
 export async function handleCreatePayment(request, env, context) {
@@ -424,12 +425,16 @@ export async function handlePaymentWebhook(request, env) {
 
           // Push notification for printing order
           if (order && order.student_id) {
-            sendTransactionalPushToStudent(env, {
+            sendUnifiedNotification(env, {
               studentId: order.student_id,
-              title: 'Print Order Paid 📄',
-              body: `Your printing order #${order.public_id} is paid and queued for printing.`,
+              title: 'Print Order Confirmed 📄',
+              body: `Payment received! Order #${order.public_id} is queued for printing.`,
+              category: 'printing',
+              icon: 'Printer',
+              actionLabel: 'View Order',
               actionUrl: `/app/orders/${order.public_id}`,
-              category: 'order_updates',
+              dedupeKey: `print_paid_${order.public_id}`,
+              relatedOrderId: order.public_id,
               data: { orderId: order.public_id, type: 'printing' }
             }).catch(() => {});
           }
@@ -437,7 +442,7 @@ export async function handlePaymentWebhook(request, env) {
 
         // Reconcile Food Checkouts & Child Orders if applicable
         const foodCheckout = await env.DB.prepare(`
-          SELECT id, payment_status FROM food_checkouts WHERE razorpay_order_id = ?
+          SELECT id, checkout_number, student_id, payment_status FROM food_checkouts WHERE razorpay_order_id = ?
         `).bind(orderId).first();
 
         if (foodCheckout && foodCheckout.payment_status !== 'paid') {
@@ -459,6 +464,21 @@ export async function handlePaymentWebhook(request, env) {
               INSERT INTO food_order_status_history (id, order_id, from_status, to_status, actor_type, actor_id, reason, created_at)
               VALUES (?, ?, ?, 'confirmed', 'webhook', 'razorpay', 'Payment captured via Razorpay webhook', ?)
             `).bind(fshId, ford.id, ford.order_status, now).run();
+          }
+
+          if (foodCheckout.student_id) {
+            sendUnifiedNotification(env, {
+              studentId: foodCheckout.student_id,
+              title: 'Payment Successful 🎉',
+              body: `Payment received! Order #${foodCheckout.checkout_number} is confirmed and sent to the counter.`,
+              category: 'food',
+              icon: 'Utensils',
+              actionLabel: 'View Order',
+              actionUrl: `/app/campus-food/orders/${foodCheckout.id}`,
+              dedupeKey: `food_paid_${foodCheckout.id}`,
+              relatedOrderId: foodCheckout.id,
+              data: { checkoutId: foodCheckout.id, checkoutNumber: foodCheckout.checkout_number }
+            }).catch(() => {});
           }
         }
 

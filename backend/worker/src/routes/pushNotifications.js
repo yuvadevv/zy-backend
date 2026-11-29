@@ -412,6 +412,42 @@ export async function handleAdminBroadcast(request, env, context) {
       });
     }
 
+    // Also persist into in-app notifications and notification_recipients
+    try {
+      const inAppNotifId = `notif_${campaignId}`;
+      await env.DB.prepare(`
+        INSERT INTO notifications (
+          id, student_id, type, title, message, category, icon, action_label, action_url,
+          audience_type, audience_filter_snapshot, created_by, status, sent_at, created_at, updated_at
+        ) VALUES (?, 'BROADCAST', 'broadcast', ?, ?, ?, 'Megaphone', ?, ?, 'broadcast', ?, ?, 'sent', ?, ?, ?)
+      `).bind(
+        inAppNotifId,
+        title.trim(),
+        message.trim(),
+        category,
+        actionLabel || 'Open',
+        actionUrl,
+        JSON.stringify(audienceFilter),
+        context.admin?.id || 'admin',
+        now,
+        now,
+        now
+      ).run();
+
+      const uniqueStudentIds = [...new Set(subscriptions.map(s => s.student_id).filter(Boolean))];
+      for (let i = 0; i < uniqueStudentIds.length; i += 50) {
+        const chunk = uniqueStudentIds.slice(i, i + 50);
+        const stmts = chunk.map(sid => env.DB.prepare(`
+          INSERT OR IGNORE INTO notification_recipients (
+            id, notification_id, user_id, delivery_status, delivered_at, created_at, updated_at
+          ) VALUES (?, ?, ?, 'delivered', ?, ?, ?)
+        `).bind(`nr_${crypto.randomUUID().replace(/-/g, '')}`, inAppNotifId, sid, now, now, now));
+        await env.DB.batch(stmts);
+      }
+    } catch (inAppErr) {
+      console.warn('[Admin Broadcast] In-app notification persistence warning:', inAppErr.message);
+    }
+
     // Execute immediate broadcast in background / batch
     const dispatchResult = await broadcastToSubscriptions(env, {
       campaignId,

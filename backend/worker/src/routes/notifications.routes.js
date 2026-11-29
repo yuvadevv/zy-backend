@@ -3,6 +3,12 @@ import { verifyAuth } from '../middleware/auth.js';
 import { verifyAdminAuth } from '../middleware/adminAuth.js';
 import { successResponse, errorResponse } from '../utils/response.js';
 import {
+  getUnifiedNotifications,
+  getUnreadNotificationCount,
+  markNotificationRead,
+  markAllNotificationsRead
+} from '../services/notificationService.js';
+import {
   handlePushSubscribe,
   handlePushUnsubscribe,
   handleGetPushPreferences,
@@ -38,39 +44,15 @@ notificationsRouter.get('/', async (request, env, context) => {
     const filter = url.searchParams.get('filter') || 'all'; // all, unread
     const category = url.searchParams.get('category') || 'all';
 
-    let query = `
-      SELECT n.*, nr.read_at, nr.created_at as received_at
-      FROM notification_recipients nr
-      JOIN notifications n ON nr.notification_id = n.id
-      WHERE nr.user_id = ?
-    `;
-    const params = [context.userId];
-
-    if (filter === 'unread') {
-      query += ` AND nr.read_at IS NULL`;
-    }
-    if (category !== 'all') {
-      query += ` AND n.category = ?`;
-      params.push(category);
-    }
-
-    // Count total
-    const countQuery = `SELECT COUNT(*) as total FROM (${query})`;
-    const totalRes = await env.DB.prepare(countQuery).bind(...params).first();
-    const total = totalRes ? totalRes.total : 0;
-
-    query += ` ORDER BY n.created_at DESC LIMIT ? OFFSET ?`;
-    params.push(limit, (page - 1) * limit);
-
-    const results = await env.DB.prepare(query).bind(...params).all();
-
-    return successResponse({
-      notifications: results.results,
-      total,
+    const result = await getUnifiedNotifications(env.DB, {
+      studentId: context.userId,
       page,
       limit,
-      totalPages: Math.ceil(total / limit)
+      filter,
+      category
     });
+
+    return successResponse(result);
   } catch (err) {
     console.error('Get Notifications Error:', err);
     return errorResponse('SERVER_ERROR', 'Failed to fetch notifications', 500);
@@ -80,12 +62,8 @@ notificationsRouter.get('/', async (request, env, context) => {
 // GET /api/notifications/unread-count
 notificationsRouter.get('/unread-count', async (request, env, context) => {
   try {
-    const result = await env.DB.prepare(`
-      SELECT COUNT(*) as count 
-      FROM notification_recipients 
-      WHERE user_id = ? AND read_at IS NULL
-    `).bind(context.userId).first();
-    return successResponse({ unreadCount: result.count });
+    const unreadCount = await getUnreadNotificationCount(env.DB, context.userId);
+    return successResponse({ unreadCount });
   } catch (err) {
     console.error('Get Unread Count Error:', err);
     return errorResponse('SERVER_ERROR', 'Failed to fetch unread count', 500);
@@ -98,10 +76,10 @@ notificationsRouter.patch('/:id/read', async (request, env, context) => {
     const url = new URL(request.url);
     const id = url.pathname.split('/')[3]; 
 
-    await env.DB.prepare(`
-      UPDATE notification_recipients SET read_at = ?
-      WHERE notification_id = ? AND user_id = ? AND read_at IS NULL
-    `).bind(Date.now(), id, context.userId).run();
+    await markNotificationRead(env.DB, {
+      studentId: context.userId,
+      notificationId: id
+    });
 
     return successResponse({ success: true });
   } catch (err) {
@@ -113,11 +91,7 @@ notificationsRouter.patch('/:id/read', async (request, env, context) => {
 // PATCH /api/notifications/read-all
 notificationsRouter.patch('/read-all', async (request, env, context) => {
   try {
-    await env.DB.prepare(`
-      UPDATE notification_recipients SET read_at = ?
-      WHERE user_id = ? AND read_at IS NULL
-    `).bind(Date.now(), context.userId).run();
-
+    await markAllNotificationsRead(env.DB, context.userId);
     return successResponse({ success: true });
   } catch (err) {
     console.error('Mark All Read Error:', err);

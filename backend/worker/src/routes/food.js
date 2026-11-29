@@ -10,6 +10,7 @@ import {
 import { getStudentByUserId, verifyStudentAcademicProfile } from '../services/studentService.js';
 import { PaymentProvider } from '../services/paymentProvider.js';
 import { sendTransactionalPushToStudent } from './pushNotifications.js';
+import { sendUnifiedNotification } from '../services/notificationService.js';
 
 let foodTablesInitialized = false;
 let foodTablesInitPromise = null;
@@ -1159,6 +1160,21 @@ export async function handleCreateFoodOrder(request, env, context) {
       orders: createdOrders,
     };
 
+    if (paymentMethod === 'PAY_AT_COUNTER') {
+      sendUnifiedNotification(env, {
+        studentId,
+        title: 'Order Confirmed 🍔',
+        body: `Your food order #${publicCheckoutNumber} (₹${checkoutGrandTotal}) has been received. Head to the counter to pay and collect.`,
+        category: 'food',
+        icon: 'Utensils',
+        actionLabel: 'View Order',
+        actionUrl: `/app/campus-food/orders/${internalCheckoutId}`,
+        dedupeKey: `food_placed_${internalCheckoutId}`,
+        relatedOrderId: internalCheckoutId,
+        data: { checkoutId: internalCheckoutId, checkoutNumber: publicCheckoutNumber }
+      }).catch((e) => console.warn('[Food Order Placed Notif Error]:', e.message));
+    }
+
     return successResponse({
       checkout: fullCheckout,
       order: createdOrders[0], // for backwards compatibility with single-counter readers
@@ -1240,6 +1256,19 @@ export async function handleVerifyFoodPayment(request, env, context) {
           await recordFoodOrderStatusHistory(env.DB, ord.id, 'payment_pending', 'confirmed', 'system', 'payment_verified', 'Online UPI Payment Confirmed');
         }
 
+        sendUnifiedNotification(env, {
+          studentId,
+          title: 'Payment Successful 🎉',
+          body: `Payment of ₹${checkout.grand_total} received! Order #${checkout.checkout_number} is confirmed and sent to the counter.`,
+          category: 'food',
+          icon: 'Utensils',
+          actionLabel: 'View Order',
+          actionUrl: `/app/campus-food/orders/${checkout.id}`,
+          dedupeKey: `food_paid_${checkout.id}`,
+          relatedOrderId: checkout.id,
+          data: { checkoutId: checkout.id, checkoutNumber: checkout.checkout_number }
+        }).catch((e) => console.warn('[Food Payment Verified Notif Error]:', e.message));
+
         return successResponse({
           status: 'paid',
           paymentStatus: 'paid',
@@ -1293,6 +1322,19 @@ export async function handleVerifyFoodPayment(request, env, context) {
         WHERE checkout_id = ?
       `).bind(paymentId, now, order.checkout_id).run();
     }
+
+    sendUnifiedNotification(env, {
+      studentId,
+      title: 'Payment Successful 🎉',
+      body: `Payment of ₹${order.grand_total} received! Order #${order.order_number} is confirmed and sent to the counter.`,
+      category: 'food',
+      icon: 'Utensils',
+      actionLabel: 'View Order',
+      actionUrl: `/app/campus-food/orders/${order.checkout_id || order.id}`,
+      dedupeKey: `food_paid_${order.id}`,
+      relatedOrderId: order.id,
+      data: { orderId: order.id, orderNumber: order.order_number }
+    }).catch((e) => console.warn('[Food Payment Verified Notif Error]:', e.message));
 
     return successResponse({
       status: 'paid',
@@ -1927,14 +1969,18 @@ export async function handleVendorUpdateOrderStatus(request, env, context, order
         msg = `Your food order #${order.order_number} has been cancelled.`;
       }
 
-      sendTransactionalPushToStudent(env, {
+      sendUnifiedNotification(env, {
         studentId: order.student_id,
         title,
         body: msg,
+        category: 'food',
+        icon: 'Utensils',
+        actionLabel: 'View Order',
         actionUrl: destinationUrl,
-        category: 'order_updates',
+        dedupeKey: `food_status_${order.id}_${targetStatus}`,
+        relatedOrderId: order.id,
         data: { orderId: order.id, orderNumber: order.order_number, status: targetStatus }
-      }).catch((e) => console.warn('[Push Notification Error]:', e.message));
+      }).catch((e) => console.warn('[Unified Food Notif Error]:', e.message));
     }
 
     return successResponse({

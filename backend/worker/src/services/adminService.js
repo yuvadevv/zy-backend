@@ -1,4 +1,5 @@
 import { getISTDateParts, computeEtaMsIST } from './deliveryScheduleService.js';
+import { sendUnifiedNotification } from './notificationService.js';
 
 export const VALID_TRANSITIONS = {
   'received': ['accepted', 'cancelled', 'rejected'],
@@ -407,7 +408,7 @@ export async function updateAdminOrdersBulk(db, publicOrderIds, updates, adminId
   }
 
   const placeholders = publicOrderIds.map(() => '?').join(',');
-  let selectQuery = `SELECT internal_id, public_id, status, vendor_id FROM orders WHERE public_id IN (${placeholders})`;
+  let selectQuery = `SELECT internal_id, public_id, student_id, status, vendor_id FROM orders WHERE public_id IN (${placeholders})`;
   const params = [...publicOrderIds];
   if (vendorIdScope) {
     selectQuery += ` AND vendor_id = ?`;
@@ -516,8 +517,51 @@ export async function updateAdminOrdersBulk(db, publicOrderIds, updates, adminId
       await db.batch([...stmts, ...auditStmts]);
       if (status === 'cancelled' || status === 'refunded') {
         const { revertOrderReferralQualification } = await import('./referralService.js');
-        for (const o of orders) {
+        for (const o of (orders.results || [])) {
           try { await revertOrderReferralQualification(db, o.internal_id); } catch (e) {}
+        }
+      }
+
+      // Dispatch unified notifications to students on printing order status changes
+      if (status) {
+        const envContext = { DB: db };
+        for (const o of (orders.results || [])) {
+          if (o.student_id && o.status !== status) {
+            let notifTitle = null;
+            let notifBody = null;
+
+            if (status === 'printing') {
+              notifTitle = 'Printing in Progress 🖨️';
+              notifBody = `Your print order #${o.public_id} is currently being printed.`;
+            } else if (status === 'ready_for_pickup') {
+              notifTitle = 'Printouts Ready for Pickup 📦';
+              notifBody = `Order #${o.public_id} is printed and ready for pickup at the campus store.`;
+            } else if (status === 'out_for_delivery') {
+              notifTitle = 'Out for Classroom Delivery 🚚';
+              notifBody = `Order #${o.public_id} is on its way directly to your classroom.`;
+            } else if (status === 'delivered') {
+              notifTitle = 'Delivered to Classroom ✅';
+              notifBody = `Your printouts for order #${o.public_id} have been delivered to your classroom.`;
+            } else if (status === 'cancelled') {
+              notifTitle = 'Print Order Cancelled ❌';
+              notifBody = `Your print order #${o.public_id} has been cancelled.`;
+            }
+
+            if (notifTitle && notifBody) {
+              sendUnifiedNotification(envContext, {
+                studentId: o.student_id,
+                title: notifTitle,
+                body: notifBody,
+                category: 'printing',
+                icon: 'Printer',
+                actionLabel: 'View Order',
+                actionUrl: `/app/orders/${o.public_id}`,
+                dedupeKey: `print_status_${o.public_id}_${status}`,
+                relatedOrderId: o.public_id,
+                data: { orderId: o.public_id, status }
+              }).catch((e) => console.warn('[Print Order Status Notif Error]:', e.message));
+            }
+          }
         }
       }
     } catch (e) {
