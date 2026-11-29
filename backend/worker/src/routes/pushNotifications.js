@@ -98,6 +98,13 @@ export async function handlePushSubscribe(request, env, context) {
 
     const trimmedToken = fcmToken.trim();
     const now = Date.now();
+    const isProd = (env?.ENVIRONMENT === 'production' || 
+                   (typeof process !== 'undefined' && (process.env?.NODE_ENV === 'production' || process.env?.VERCEL === '1')));
+
+    if (isProd && (trimmedToken.startsWith('wp_token_') || trimmedToken.startsWith('mock_token_'))) {
+      return errorResponse('BAD_REQUEST', 'Invalid push registration token. Real FCM registration token required.', 400);
+    }
+
     const defaultPreferences = JSON.stringify(preferences || {
       order_updates: true,
       food_announcements: true,
@@ -105,7 +112,19 @@ export async function handlePushSubscribe(request, env, context) {
       campus_announcements: true
     });
 
-    // Check if subscription already exists for this (student_id, fcm_token)
+    // 1. Shared Device Hygiene: Deactivate any other student's active registration with this same token
+    try {
+      await env.DB.prepare(`
+        UPDATE push_subscriptions 
+        SET is_active = 0, updated_at = ? 
+        WHERE fcm_token = ? AND student_id != ?
+      `).bind(now, trimmedToken, studentId).run();
+    } catch (e) {
+      // Safe non-blocking warning
+      console.warn('[Push Subscribe] Shared device token hygiene notice:', e.message);
+    }
+
+    // 2. Check if subscription already exists for this (student_id, fcm_token)
     const existing = await env.DB.prepare(
       `SELECT id, is_active FROM push_subscriptions WHERE student_id = ? AND fcm_token = ?`
     ).bind(studentId, trimmedToken).first();

@@ -11,42 +11,54 @@ import { SignJWT, importPKCS8 } from 'jose';
  */
 
 let cachedAccessToken = null;
+let cachedProjectId = null;
 let tokenExpiryTime = 0;
+
+/**
+ * Helper to safely extract credentials from env or process.env
+ */
+function getFirebaseCredentials(env = {}) {
+  const rawKey = env.FIREBASE_SERVICE_ACCOUNT_KEY || (typeof process !== 'undefined' ? process.env?.FIREBASE_SERVICE_ACCOUNT_KEY : null);
+  const clientEmail = env.FIREBASE_CLIENT_EMAIL || (typeof process !== 'undefined' ? process.env?.FIREBASE_CLIENT_EMAIL : null);
+  const privateKey = env.FIREBASE_PRIVATE_KEY || (typeof process !== 'undefined' ? process.env?.FIREBASE_PRIVATE_KEY : null);
+  const projectId = env.FIREBASE_PROJECT_ID || (typeof process !== 'undefined' ? process.env?.FIREBASE_PROJECT_ID : null);
+
+  let serviceAccount = null;
+
+  if (rawKey) {
+    try {
+      serviceAccount = typeof rawKey === 'string' ? JSON.parse(rawKey) : rawKey;
+    } catch (e) {
+      console.warn('[FCM] Failed to parse FIREBASE_SERVICE_ACCOUNT_KEY JSON:', e.message);
+    }
+  }
+
+  if (!serviceAccount && clientEmail && privateKey) {
+    serviceAccount = {
+      client_email: clientEmail,
+      private_key: privateKey.replace(/\\n/g, '\n'),
+      project_id: projectId || 'blintzy-noti'
+    };
+  }
+
+  return serviceAccount;
+}
 
 /**
  * Generate OAuth2 Access Token for FCM v1 using Service Account JSON or credentials
  */
-async function getFcmAccessToken(env) {
+export async function getFcmAccessToken(env = {}) {
   const now = Math.floor(Date.now() / 1000);
   if (cachedAccessToken && now < tokenExpiryTime - 60) {
-    return cachedAccessToken;
+    return { token: cachedAccessToken, projectId: cachedProjectId || 'blintzy-noti' };
   }
 
-  let serviceAccount = null;
-
-  // 1. Check raw JSON env variable
-  if (env.FIREBASE_SERVICE_ACCOUNT_KEY) {
-    try {
-      serviceAccount = typeof env.FIREBASE_SERVICE_ACCOUNT_KEY === 'string'
-        ? JSON.parse(env.FIREBASE_SERVICE_ACCOUNT_KEY)
-        : env.FIREBASE_SERVICE_ACCOUNT_KEY;
-    } catch (e) {
-      console.warn('[FCM] Failed to parse FIREBASE_SERVICE_ACCOUNT_KEY:', e.message);
-    }
-  }
-
-  // 2. Check individual fields
-  if (!serviceAccount && env.FIREBASE_CLIENT_EMAIL && env.FIREBASE_PRIVATE_KEY) {
-    serviceAccount = {
-      client_email: env.FIREBASE_CLIENT_EMAIL,
-      private_key: env.FIREBASE_PRIVATE_KEY.replace(/\\n/g, '\n'),
-      project_id: env.FIREBASE_PROJECT_ID
-    };
-  }
-
+  const serviceAccount = getFirebaseCredentials(env);
   if (!serviceAccount || !serviceAccount.client_email || !serviceAccount.private_key) {
-    return null; // Signals sandbox/mock mode
+    return null; // Signals sandbox/mock mode or unconfigured
   }
+
+  const effectiveProjectId = serviceAccount.project_id || env.FIREBASE_PROJECT_ID || (typeof process !== 'undefined' ? process.env?.FIREBASE_PROJECT_ID : null) || 'blintzy-noti';
 
   try {
     const formattedKey = serviceAccount.private_key.replace(/\\n/g, '\n');
@@ -74,16 +86,17 @@ async function getFcmAccessToken(env) {
 
     if (!tokenRes.ok) {
       const errText = await tokenRes.text();
-      console.error('[FCM] Failed to exchange JWT for Google access token:', errText);
+      console.error('[FCM] Failed to exchange JWT for Google access token (status:', tokenRes.status, ')');
       return null;
     }
 
     const data = await tokenRes.json();
     cachedAccessToken = data.access_token;
+    cachedProjectId = effectiveProjectId;
     tokenExpiryTime = now + (data.expires_in || 3600);
-    return cachedAccessToken;
+    return { token: cachedAccessToken, projectId: effectiveProjectId };
   } catch (err) {
-    console.error('[FCM] Error generating access token:', err);
+    console.error('[FCM] Error generating access token:', err.message);
     return null;
   }
 }
@@ -91,25 +104,52 @@ async function getFcmAccessToken(env) {
 /**
  * Deliver a single FCM v1 push notification
  */
-export async function sendFcmNotification(env, { token, title, body, imageUrl, actionUrl, data = {} }) {
+export async function sendFcmNotification(env, { token, title, body, imageUrl, actionUrl, data = {}, tag }) {
   if (!token) return { success: false, error: 'MISSING_TOKEN' };
 
-  // Simulated / Mock token handling for testing
-  if (token.startsWith('mock_token_') || token.startsWith('test_token_')) {
+  const isProd = (env?.ENVIRONMENT === 'production' || 
+                 (typeof process !== 'undefined' && (process.env?.NODE_ENV === 'production' || process.env?.VERCEL === '1')));
+
+  // Check for mock / placeholder tokens
+  if (token.startsWith('mock_token_') || token.startsWith('test_token_') || token.startsWith('wp_token_')) {
+    if (isProd) {
+      // In production, never deliver or pretend success for fake tokens
+      return { success: false, error: 'INVALID_MOCK_TOKEN', message: 'Placeholder or simulated tokens are rejected in production', shouldDeactivate: true };
+    }
     if (token.includes('invalid') || token.includes('expired')) {
       return { success: false, error: 'UNREGISTERED', shouldDeactivate: true };
     }
     return { success: true, messageId: `mock_${Date.now()}_${Math.random().toString(36).substring(2, 7)}` };
   }
 
-  const projectId = env.FIREBASE_PROJECT_ID || 'blintzy-campus';
-  const accessToken = await getFcmAccessToken(env);
+  const authData = await getFcmAccessToken(env);
 
-  // If no production credentials provided, fallback to Sandbox logger
-  if (!accessToken) {
+  // If credentials missing
+  if (!authData || !authData.token) {
+    if (isProd) {
+      console.error('[FCM Production Error] Firebase service account credentials missing or invalid in production.');
+      return { success: false, error: 'FIREBASE_NOT_CONFIGURED', message: 'Firebase credentials are not configured in production.' };
+    }
     console.log(`[FCM Sandbox Mock] Sent push to token: ${token.slice(0, 15)}... | Title: "${title}" | Body: "${body}"`);
     return { success: true, messageId: `sandbox_${Date.now()}`, mode: 'sandbox' };
   }
+
+  const { token: accessToken, projectId } = authData;
+
+  // Build clean string-only data map (FCM v1 requires all values in data to be strings)
+  const cleanData = {};
+  if (actionUrl) {
+    cleanData.url = String(actionUrl);
+    cleanData.click_action = String(actionUrl);
+  }
+  if (tag) {
+    cleanData.tag = String(tag);
+  }
+  for (const [k, v] of Object.entries(data)) {
+    cleanData[k] = typeof v === 'string' ? v : JSON.stringify(v);
+  }
+
+  const notificationTag = tag || cleanData.tag || (cleanData.orderId ? `order_${cleanData.orderId}` : undefined);
 
   const payload = {
     message: {
@@ -119,13 +159,7 @@ export async function sendFcmNotification(env, { token, title, body, imageUrl, a
         body,
         ...(imageUrl ? { image: imageUrl } : {})
       },
-      data: {
-        click_action: actionUrl || '/app',
-        url: actionUrl || '/app',
-        ...Object.fromEntries(
-          Object.entries(data).map(([k, v]) => [k, typeof v === 'string' ? v : JSON.stringify(v)])
-        )
-      },
+      data: cleanData,
       webpush: {
         fcm_options: {
           link: actionUrl || '/app'
@@ -134,7 +168,8 @@ export async function sendFcmNotification(env, { token, title, body, imageUrl, a
           icon: '/icons/icon-192x192.png',
           badge: '/icons/badge-72x72.png',
           vibrate: [200, 100, 200],
-          requireInteraction: false
+          requireInteraction: false,
+          ...(notificationTag ? { tag: notificationTag, renotify: true } : {})
         }
       }
     }
@@ -170,7 +205,7 @@ export async function sendFcmNotification(env, { token, title, body, imageUrl, a
     return {
       success: false,
       error: errorCode,
-      message: errData?.error?.message,
+      message: errData?.error?.message || 'FCM delivery failed',
       shouldDeactivate
     };
   } catch (netErr) {

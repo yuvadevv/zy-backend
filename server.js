@@ -62,7 +62,11 @@ const env = {
   RAZORPAY_KEY_SECRET: process.env.RAZORPAY_KEY_SECRET,
   RAZORPAY_WEBHOOK_SECRET: process.env.RAZORPAY_WEBHOOK_SECRET,
   PAYMENT_MODE: process.env.PAYMENT_MODE || 'razorpay',
-  ENVIRONMENT: process.env.ENVIRONMENT || 'development'
+  ENVIRONMENT: process.env.ENVIRONMENT || 'development',
+  FIREBASE_PROJECT_ID: process.env.FIREBASE_PROJECT_ID,
+  FIREBASE_CLIENT_EMAIL: process.env.FIREBASE_CLIENT_EMAIL,
+  FIREBASE_PRIVATE_KEY: process.env.FIREBASE_PRIVATE_KEY,
+  FIREBASE_SERVICE_ACCOUNT_KEY: process.env.FIREBASE_SERVICE_ACCOUNT_KEY
 };
 
 const server = http.createServer(async (req, res) => {

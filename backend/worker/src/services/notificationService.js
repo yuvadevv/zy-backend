@@ -230,12 +230,19 @@ export async function markAllNotificationsRead(db, studentId) {
     `).bind(studentId, studentId, studentId).all();
 
     for (const notif of (unreadNotifs.results || [])) {
-      await db.prepare(`
-        INSERT INTO notification_recipients (
-          id, notification_id, user_id, delivery_status, delivered_at, read_at, created_at, updated_at
-        ) VALUES (?, ?, ?, 'delivered', ?, ?, ?, ?)
-        ON CONFLICT(notification_id, user_id) DO UPDATE SET read_at = excluded.read_at, updated_at = excluded.updated_at
-      `).bind(`nr_${crypto.randomUUID().replace(/-/g, '')}`, notif.id, studentId, now, now, now, now).run();
+      try {
+        await db.prepare(`
+          INSERT INTO notification_recipients (
+            id, notification_id, user_id, delivery_status, delivered_at, read_at, created_at, updated_at
+          ) VALUES (?, ?, ?, 'delivered', ?, ?, ?, ?)
+          ON CONFLICT(notification_id, user_id) DO UPDATE SET read_at = excluded.read_at, updated_at = excluded.updated_at
+        `).bind(`nr_${crypto.randomUUID().replace(/-/g, '')}`, notif.id, studentId, now, now, now, now).run();
+      } catch (nrSingleErr) {
+        await db.prepare(`
+          UPDATE notification_recipients SET read_at = ?, updated_at = ?
+          WHERE notification_id = ? AND user_id = ?
+        `).bind(now, now, notif.id, studentId).run().catch(() => {});
+      }
     }
   } catch (bulkErr) {
     await db.prepare(`
