@@ -269,11 +269,40 @@ export async function handleUpdatePushPreferences(request, env, context) {
 }
 
 /**
+ * Helper to normalize, deduplicate, and cap studentIds (max 500 unique IDs)
+ */
+export function normalizeStudentIds(rawIds) {
+  if (!Array.isArray(rawIds)) return [];
+  const trimmed = rawIds
+    .filter((id) => typeof id === 'string')
+    .map((id) => id.trim())
+    .filter((id) => id.length > 0);
+  return [...new Set(trimmed)].slice(0, 500);
+}
+
+/**
  * Helper to build SQL filter for audience
  */
-function buildAudienceQuery(filter = {}) {
+export function buildAudienceQuery(filter = {}) {
   let whereClauses = ['ps.is_active = 1'];
   let params = [];
+
+  const isTargeted =
+    filter.mode === 'individual' ||
+    filter.mode === 'selected' ||
+    filter.studentIds !== undefined;
+
+  if (isTargeted) {
+    const cleanIds = normalizeStudentIds(filter.studentIds);
+    if (cleanIds.length === 0) {
+      // Fail closed: never allow malformed/empty targeted requests to broadcast to all students
+      whereClauses.push('1 = 0');
+      return { whereClauses, params };
+    }
+    const placeholders = cleanIds.map(() => '?').join(',');
+    whereClauses.push(`ps.student_id IN (${placeholders})`);
+    params.push(...cleanIds);
+  }
 
   if (filter.branchId && filter.branchId !== 'all') {
     whereClauses.push('s.branch_id = ?');
@@ -307,11 +336,18 @@ export async function handleGetAudienceCount(request, env, context) {
   try {
     await ensurePushTables(env.DB);
     const url = new URL(request.url);
+    const hasStudentIdsParam = url.searchParams.has('studentIds');
+    const rawStudentIds = url.searchParams.get('studentIds') || '';
+    const studentIds = rawStudentIds
+      ? rawStudentIds.split(',').map((s) => s.trim()).filter(Boolean)
+      : [];
+
     const filter = {
       branchId: url.searchParams.get('branchId') || 'all',
       studyYearId: url.searchParams.get('studyYearId') || 'all',
       section: url.searchParams.get('section') || 'all',
-      service: url.searchParams.get('service') || 'all'
+      service: url.searchParams.get('service') || 'all',
+      ...(hasStudentIdsParam ? { studentIds } : {})
     };
 
     const { whereClauses, params } = buildAudienceQuery(filter);
@@ -370,6 +406,15 @@ export async function handleAdminBroadcast(request, env, context) {
     // URL validation: must be relative internal URL (/app/...) or valid https://
     if (actionUrl && !actionUrl.startsWith('/') && !actionUrl.startsWith('https://')) {
       return errorResponse('BAD_REQUEST', 'Action URL must be a valid internal path or HTTPS URL', 400);
+    }
+
+    const isTargetedMode =
+      audienceFilter?.mode === 'individual' ||
+      audienceFilter?.mode === 'selected' ||
+      audienceFilter?.studentIds !== undefined;
+
+    if (isTargetedMode && normalizeStudentIds(audienceFilter?.studentIds).length === 0) {
+      return errorResponse('BAD_REQUEST', 'At least one valid student ID must be selected for individual or selected-student delivery', 400);
     }
 
     const now = Date.now();
