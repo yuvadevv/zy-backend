@@ -1,0 +1,66 @@
+/**
+ * Safe short-TTL in-memory cache with in-flight request coalescing
+ * and prefix-based invalidation. Falls back to fetcher() on any error.
+ */
+const store = new Map();
+const inFlight = new Map();
+
+export async function getOrSetCache(key, ttlMs, fetcher) {
+  try {
+    const now = Date.now();
+    const entry = store.get(key);
+    if (entry && entry.expiresAt > now) {
+      return { value: entry.value, cacheStatus: 'HIT' };
+    }
+
+    if (inFlight.has(key)) {
+      const value = await inFlight.get(key);
+      return { value, cacheStatus: 'COALESCED' };
+    }
+
+    const promise = Promise.resolve()
+      .then(() => fetcher())
+      .then((value) => {
+        if (value !== undefined) {
+          store.set(key, { value, expiresAt: Date.now() + ttlMs });
+        }
+        inFlight.delete(key);
+        return value;
+      })
+      .catch((err) => {
+        inFlight.delete(key);
+        throw err;
+      });
+
+    inFlight.set(key, promise);
+    const value = await promise;
+    return { value, cacheStatus: 'MISS' };
+  } catch (err) {
+    // Graceful fallback if cache layer itself fails
+    const value = await fetcher();
+    return { value, cacheStatus: 'BYPASS' };
+  }
+}
+
+export function invalidateCachePrefix(prefix) {
+  for (const k of store.keys()) {
+    if (k.startsWith(prefix)) {
+      store.delete(k);
+    }
+  }
+}
+
+export function clearAllCache() {
+  store.clear();
+  inFlight.clear();
+}
+
+export async function cachedResponse(key, ttlMs, fetcher) {
+  const { value } = await getOrSetCache(key, ttlMs, async () => {
+    const res = await fetcher();
+    const bodyText = await res.text();
+    const headers = Object.fromEntries(res.headers.entries());
+    return { status: res.status, headers, bodyText };
+  });
+  return new Response(value.bodyText, { status: value.status, headers: value.headers });
+}

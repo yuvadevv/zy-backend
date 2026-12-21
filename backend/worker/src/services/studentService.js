@@ -36,9 +36,8 @@ export async function getStudentByUserId(db, userId) {
     const stmt = db.prepare(`
       SELECT s.id, s.name, s.roll_number, s.phone, s.email, s.avatar_url, s.academic_profile_completed,
              s.college_id, s.branch_id, s.study_year_id as year, s.semester_id as semester, s.section,
-             sec.name as section_name, s.block_id, s.classroom_id
+             s.section as section_name, s.block_id, s.classroom_id
       FROM students s
-      LEFT JOIN sections sec ON s.section = sec.id
       WHERE s.id = ?
     `).bind(userId);
     

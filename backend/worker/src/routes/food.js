@@ -1,4 +1,5 @@
 import { errorResponse, successResponse } from '../utils/response.js';
+import { invalidateCachePrefix } from '../utils/cache.js';
 import { 
   validateAndPriceFoodOrder, 
   validateAndPriceFoodMultiOrder,
@@ -6,11 +7,13 @@ import {
   seedInitialMenuItems, 
   getFoodImageFallback, 
   ITEM_IMAGE_MAP 
+  , RCE_MESS_WEEKLY_MENU
 } from '../config/foodMenu.js';
 import { getStudentByUserId, verifyStudentAcademicProfile } from '../services/studentService.js';
 import { PaymentProvider } from '../services/paymentProvider.js';
 import { sendTransactionalPushToStudent } from './pushNotifications.js';
 import { sendUnifiedNotification } from '../services/notificationService.js';
+import { issueCollectionTicket } from '../services/ticketService.js';
 
 let foodTablesInitialized = false;
 let foodTablesInitPromise = null;
@@ -809,6 +812,7 @@ export async function handleUpdateFoodMessWeeklyMenu(request, env, context, menu
       menuId
     ).run();
 
+    invalidateCachePrefix('mess:weekly-menu:');
     return successResponse({ success: true, message: 'Mess weekly menu updated successfully' });
   } catch (err) {
     console.error('Update Mess Weekly Menu Error:', err);
@@ -1160,7 +1164,7 @@ export async function handleCreateFoodOrder(request, env, context) {
       orders: createdOrders,
     };
 
-    if (paymentMethod === 'PAY_AT_COUNTER') {
+    if (paymentMethod === 'CASH_AT_COUNTER' || paymentMethod === 'PAY_AT_COUNTER') {
       sendUnifiedNotification(env, {
         studentId,
         title: 'Order Confirmed 🍔',
@@ -1307,6 +1311,19 @@ export async function handleVerifyFoodPayment(request, env, context) {
     `).bind(paymentId, now, order.id).run();
 
     await recordFoodOrderStatusHistory(env.DB, order.id, order.order_status, 'confirmed', 'system', 'payment_verified', 'Online UPI Payment Confirmed');
+
+    // Issue unified collection ticket for Food Canteen (idempotent)
+    try {
+      await issueCollectionTicket(env.DB, {
+        orderId: order.id,
+        orderPublicId: order.order_number || order.id,
+        businessType: 'food',
+        vendorId: order.vendor_id,
+        studentId
+      });
+    } catch (tktErr) {
+      console.warn('Food ticket issuance error (non-fatal):', tktErr?.message);
+    }
 
     // If order is part of parent checkout, update parent checkout and siblings
     if (order.checkout_id) {
@@ -1642,8 +1659,12 @@ export async function handleVerifyFoodPickup(request, env, context, id) {
       return errorResponse('CONFLICT', `Order #${order.token_number} has ALREADY been collected at ${collectedTime}. Credentials cannot be reused.`, 409);
     }
 
-    if (order.order_status === 'cancelled') {
-      return errorResponse('BAD_REQUEST', `Order #${order.token_number} was cancelled. Cannot verify pickup.`, 400);
+    if (order.order_status === 'cancelled' || order.payment_status === 'refunded') {
+      return errorResponse('BAD_REQUEST', `Order #${order.token_number} was cancelled or refunded. Cannot verify pickup.`, 400);
+    }
+
+    if (order.payment_method === 'ONLINE_UPI' && order.payment_status !== 'paid') {
+      return errorResponse('PAYMENT_NOT_VERIFIED', 'Online payment not verified. Do not release order.', 402);
     }
 
     const matchesOtp = order.pickup_otp === cleanCred;
@@ -2092,6 +2113,7 @@ export async function handleVendorCreateMenuItem(request, env, context) {
 
     invalidateFoodProductsCache();
 
+    invalidateCachePrefix('food:products:');
     return successResponse({
       success: true,
       item: {
@@ -2163,6 +2185,7 @@ export async function handleVendorUpdateMenuItem(request, env, context, id) {
 
     invalidateFoodProductsCache();
 
+    invalidateCachePrefix('food:products:');
     return successResponse({
       success: true,
       message: 'Product updated successfully.',
@@ -2352,8 +2375,12 @@ export async function handleVendorVerifyPickup(request, env, context) {
       );
     }
 
-    if (order.order_status === 'cancelled') {
-      return errorResponse('BAD_REQUEST', `Order #${order.token_number} was cancelled. Cannot verify pickup.`, 400);
+    if (order.order_status === 'cancelled' || order.payment_status === 'refunded') {
+      return errorResponse('BAD_REQUEST', `Order #${order.token_number} was cancelled or refunded. Cannot verify pickup.`, 400);
+    }
+
+    if (order.payment_method === 'ONLINE_UPI' && order.payment_status !== 'paid') {
+      return errorResponse('PAYMENT_NOT_VERIFIED', 'Online payment not verified. Do not release order.', 402);
     }
 
     const now = Date.now();
@@ -2917,6 +2944,7 @@ export async function handleVendorCreateMessSchedule(request, env, context) {
     ).run();
 
     await logVendorAudit(env.DB, vendorId, 'mess_schedule_created', { id, meal_type, date, menu_title });
+    invalidateCachePrefix('mess:weekly-menu:');
     return successResponse({ schedule: { id, meal_type, date, menu_title, menu_items, price: Number(price) || 80 } });
   } catch (err) {
     console.error('Vendor Create Mess Schedule Error:', err);
@@ -2961,6 +2989,7 @@ export async function handleVendorUpdateMessSchedule(request, env, context, id) 
 
     await logVendorAudit(env.DB, vendorId, 'mess_schedule_updated', { id, menu_title, capacity, is_available });
 
+    invalidateCachePrefix('mess:weekly-menu:');
     return successResponse({
       schedule: { ...existing, menu_title, menu_items, capacity, price, start_time, end_time, cutoff_time, is_available, updated_at: now }
     });
@@ -3744,6 +3773,7 @@ export async function handleVendorBulkCreateMenu(request, env, context) {
 
     await logVendorAudit(env.DB, vendorId, 'bulk_menu_created', { count: validProducts.length });
 
+    invalidateCachePrefix('food:products:');
     return successResponse({
       createdCount: validProducts.length,
       items: validProducts,

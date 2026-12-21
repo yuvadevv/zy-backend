@@ -1,9 +1,10 @@
 import { getFilters, getManuals, getManualById } from '../services/manualService.js';
 import { successResponse, errorResponse } from '../utils/response.js';
+import { getOrSetCache } from '../utils/cache.js';
 
 export async function handleGetFilters(request, env) {
   try {
-    const filters = await getFilters(env.DB);
+    const { value: filters } = await getOrSetCache('manuals:filters', 30000, () => getFilters(env.DB));
     return successResponse(filters, 200);
   } catch (error) {
     console.error('D1 Error fetching filters:', error);
@@ -22,7 +23,8 @@ export async function handleGetManuals(request, env) {
       search: url.searchParams.get('search')
     };
 
-    const manuals = await getManuals(env.DB, params);
+    const cacheKey = `manuals:list:${JSON.stringify(params)}`;
+    const { value: manuals } = await getOrSetCache(cacheKey, 30000, () => getManuals(env.DB, params));
     return successResponse({ manuals }, 200);
   } catch (error) {
     console.error('D1 Error fetching manuals:', error);

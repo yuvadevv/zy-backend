@@ -13,7 +13,7 @@ import {
   handleAdminOrdersExport,
   handleAdminOrdersImportValidate,
   handleAdminOrdersImportCommit,
-  handleAdminGetPayments, handleAdminGetVendors, handleAdminGetAuditLogs, handleAdminGetAnalytics,
+  handleAdminGetPayments, handleAdminGetVendors, handleAdminGetAuditLogs, handleAdminGetCollections, handleAdminGetMessOverview, handleAdminPatchMessSchedule, handleAdminGetMessAudit, handleAdminGetAnalytics,
   handleAdminGetContent, handleAdminPostContent, handleAdminPatchContent, handleAdminDeleteContent,
   handleAdminGetExports, handleAdminUploadContent,
   handleAdminGetPaymentGatewayStatus, handleAdminPatchPaymentGateway, handleAdminTestPaymentGateway,
@@ -290,6 +290,7 @@ adminRouter.post('/vendors', perm('vendors.edit'), handleAdminPostVendor);
 adminRouter.get('/referrals', perm('users.view'), handleAdminGetReferrals);
 adminRouter.get('/referrals/stats', perm('analytics.view'), handleAdminGetReferralStats);
 adminRouter.get('/audit', perm('audit.view'), handleAdminGetAuditLogs);
+adminRouter.get('/collections', perm('audit.view'), handleAdminGetCollections);
 adminRouter.get('/content', perm('content.view'), handleAdminGetContent);
 adminRouter.post('/content', perm('content.edit'), handleAdminPostContent);
 adminRouter.patch('/content/:id', perm('content.edit'), (req, env, ctx) => handleAdminPatchContent(req, env, ctx, req.params.id));
@@ -300,27 +301,30 @@ adminRouter.get('/exports/:type', (req, env, ctx) => perm(`exports.${req.params.
 // ==========================================
 // CENTRAL BLINTZY FOOD ADMINISTRATION
 // ==========================================
-adminRouter.get('/food/overview', handleAdminGetFoodOverview);
-adminRouter.get('/food/vendors', handleAdminGetFoodVendors);
-adminRouter.get('/food/vendors/applications', handleAdminGetVendorApplications);
-adminRouter.get('/food/vendors/:id', (req, env, ctx) => handleAdminGetFoodVendorById(req, env, ctx, req.params.id));
-adminRouter.patch('/food/vendors/:id/status', (req, env, ctx) => handleAdminPatchFoodVendorStatus(req, env, ctx, req.params.id));
-adminRouter.post('/food/vendors/:id/approve', (req, env, ctx) => handleAdminApproveVendor(req, env, ctx, req.params.id));
-adminRouter.post('/food/vendors/:id/reject', (req, env, ctx) => handleAdminRejectVendor(req, env, ctx, req.params.id));
+adminRouter.get('/food/overview', perm('analytics.view'), handleAdminGetFoodOverview);
+adminRouter.get('/food/vendors', perm('vendors.view'), handleAdminGetFoodVendors);
+adminRouter.get('/food/vendors/applications', perm('vendors.view'), handleAdminGetVendorApplications);
+adminRouter.get('/food/vendors/:id', perm('vendors.view'), (req, env, ctx) => handleAdminGetFoodVendorById(req, env, ctx, req.params.id));
+adminRouter.patch('/food/vendors/:id/status', perm('vendors.edit'), (req, env, ctx) => handleAdminPatchFoodVendorStatus(req, env, ctx, req.params.id));
+adminRouter.post('/food/vendors/:id/approve', perm('vendors.edit'), (req, env, ctx) => handleAdminApproveVendor(req, env, ctx, req.params.id));
+adminRouter.post('/food/vendors/:id/reject', perm('vendors.edit'), (req, env, ctx) => handleAdminRejectVendor(req, env, ctx, req.params.id));
 
-adminRouter.get('/food/orders', handleAdminGetFoodOrders);
-adminRouter.get('/food/orders/:id', (req, env, ctx) => handleAdminGetFoodOrderById(req, env, ctx, req.params.id));
-adminRouter.patch('/food/orders/:id/cancel', (req, env, ctx) => handleAdminCancelFoodOrder(req, env, ctx, req.params.id));
-adminRouter.patch('/food/orders/:id/status', (req, env, ctx) => handleAdminPatchFoodOrderStatus(req, env, ctx, req.params.id));
+adminRouter.get('/food/orders', perm('orders.view'), handleAdminGetFoodOrders);
+adminRouter.get('/food/orders/:id', perm('orders.view'), (req, env, ctx) => handleAdminGetFoodOrderById(req, env, ctx, req.params.id));
+adminRouter.patch('/food/orders/:id/cancel', perm('orders.edit'), (req, env, ctx) => handleAdminCancelFoodOrder(req, env, ctx, req.params.id));
+adminRouter.patch('/food/orders/:id/status', perm('orders.edit'), (req, env, ctx) => handleAdminPatchFoodOrderStatus(req, env, ctx, req.params.id));
 
-adminRouter.get('/food/reconciliation', handleAdminGetFoodReconciliation);
-adminRouter.post('/food/reconciliation/settle', handleAdminPostFoodSettlement);
+adminRouter.get('/food/reconciliation', perm('financials.view'), handleAdminGetFoodReconciliation);
+adminRouter.post('/food/reconciliation/settle', perm('financials.edit'), handleAdminPostFoodSettlement);
 
-adminRouter.get('/food/analytics', handleAdminGetFoodAnalytics);
+adminRouter.get('/food/analytics', perm('analytics.view'), handleAdminGetFoodAnalytics);
 
-adminRouter.get('/food/inventory', handleAdminGetFoodInventory);
-adminRouter.get('/food/inventory/logs', handleAdminGetFoodInventoryLogs);
-adminRouter.post('/food/inventory/adjust', handleAdminAdjustFoodInventory);
+adminRouter.get('/food/inventory', perm('vendors.view'), handleAdminGetFoodInventory);
+adminRouter.get('/food/inventory/logs', perm('vendors.view'), handleAdminGetFoodInventoryLogs);
+adminRouter.post('/food/inventory/adjust', perm('vendors.edit'), handleAdminAdjustFoodInventory);
 
-adminRouter.get('/food/audit-logs', handleAdminGetFoodAuditLogs);
+adminRouter.get('/food/audit-logs', perm('audit.view'), handleAdminGetFoodAuditLogs);
+adminRouter.get('/mess/overview', perm('analytics.view'), handleAdminGetMessOverview);
+adminRouter.patch('/mess/schedules/:id', perm('mess.schedules.edit'), (req, env, ctx) => handleAdminPatchMessSchedule(req, env, ctx, req.params.id));
+adminRouter.get('/mess/audit', perm('mess.audit.view'), handleAdminGetMessAudit);
 

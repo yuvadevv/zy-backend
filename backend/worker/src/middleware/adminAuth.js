@@ -55,7 +55,14 @@ export async function verifyAdminAuth(request, env) {
   // Check if user exists in admin_users with active status and load permissions
   let rawUser;
   try {
-    rawUser = await env.DB.prepare(`SELECT role, permissions FROM admin_users WHERE id = ? AND status = 'active'`).bind(userId).first();
+    rawUser = await env.DB.prepare(`
+      SELECT au.id, r.name as role, '[]' as permissions
+      FROM admin_users au
+      LEFT JOIN admin_user_roles aur ON au.id = aur.admin_id
+      LEFT JOIN roles r ON aur.role_id = r.id
+      WHERE au.id = ? AND au.status = 'active'
+      LIMIT 1
+    `).bind(userId).first();
   } catch (dbErr) {
     console.error('adminAuth: DB lookup failed:', dbErr?.message || dbErr);
     return { error: errorResponse('INTERNAL_ERROR', 'Database error during auth', 500) };

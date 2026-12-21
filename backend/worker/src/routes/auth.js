@@ -60,6 +60,14 @@ export async function handleLogin(request, env) {
       }
     }
 
+    // Block login if vendor account is deactivated/blocked in D1
+    try {
+      const vendorRecord = await env.DB.prepare('SELECT is_active FROM vendors WHERE email = ? LIMIT 1').bind(email).first();
+      if (vendorRecord && vendorRecord.is_active === 0) {
+        return errorResponse('ACCOUNT_BLOCKED', 'Your vendor account has been blocked by the administrator.', 403);
+      }
+    } catch {}
+
     const { ok, status, data } = await callSupabaseAuth(env, '/auth/v1/token?grant_type=password', {
       email,
       password

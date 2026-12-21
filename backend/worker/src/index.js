@@ -128,15 +128,22 @@ export default {
         headers: {
           'Access-Control-Allow-Origin': origin,
           'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
-          'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Requested-With, Cookie',
+          'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Requested-With, Cookie, X-Vendor-ID',
           'Access-Control-Allow-Credentials': 'true',
           'Access-Control-Max-Age': '86400',
         },
       });
     }
 
-    // 2. Ensure initial defaults
-    await ensureDefaultBanners(env);
+    // 2. Ensure initial defaults (skipped in pre-migrated staging to avoid ~100 cold-start D1 REST queries)
+    if (env.BLINTZY_ENV === 'staging') {
+      if (!initPromise) {
+        initPromise = Promise.resolve();
+        console.log('[STAGING] Skipping ensureDefaultBanners on cold start (database pre-migrated).');
+      }
+    } else {
+      await ensureDefaultBanners(env);
+    }
 
     // 3. Route dispatch
     let response;
@@ -155,7 +162,7 @@ export default {
     const finalOrigin = request.headers.get('Origin') || 'http://localhost:3000';
     corsHeaders.set('Access-Control-Allow-Origin', finalOrigin);
     corsHeaders.set('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
-    corsHeaders.set('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With, Cookie');
+    corsHeaders.set('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With, Cookie, X-Vendor-ID');
     corsHeaders.set('Access-Control-Allow-Credentials', 'true');
 
     return new Response(response.body, {
@@ -202,9 +209,9 @@ export default {
 
       for (const cf of customFilesResults || []) {
         try {
-          // Using aws4fetch or SDK here is heavy for cron, we can use a generic deletion or just rely on R2 lifecycle policies
-          // But to match current logic, we can try to initialize S3Client here, or just mark them deleted in DB
-          // Let's just mark deleted in DB. Real deletion can be done via R2 bucket lifecycle for temporary prefixes
+          if (env.CUSTOM_UPLOADS && cf.r2_object_key) {
+            await env.CUSTOM_UPLOADS.delete(cf.r2_object_key).catch(() => {});
+          }
           await env.DB.prepare(`UPDATE custom_files SET is_deleted = 1, upload_status = 'DELETED', deleted_at = ? WHERE id = ?`)
             .bind(now, cf.id)
             .run();

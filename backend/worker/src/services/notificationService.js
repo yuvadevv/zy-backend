@@ -203,11 +203,22 @@ export async function markNotificationRead(db, { studentId, notificationId }) {
       ON CONFLICT(notification_id, user_id) DO UPDATE SET read_at = excluded.read_at, updated_at = excluded.updated_at
     `).bind(`nr_${crypto.randomUUID().replace(/-/g, '')}`, notificationId, studentId, now, now, now, now).run();
   } catch (nrErr) {
-    // If table doesn't support UPSERT, fallback to standard update
-    await db.prepare(`
-      UPDATE notification_recipients SET read_at = ?, updated_at = ?
-      WHERE notification_id = ? AND user_id = ? AND read_at IS NULL
-    `).bind(now, now, notificationId, studentId).run();
+    // If table doesn't support UPSERT, fallback to check-then-update-or-insert
+    const existing = await db.prepare(`
+      SELECT id FROM notification_recipients WHERE notification_id = ? AND user_id = ? LIMIT 1
+    `).bind(notificationId, studentId).first().catch(() => null);
+    if (existing?.id) {
+      await db.prepare(`
+        UPDATE notification_recipients SET read_at = ?, updated_at = ?
+        WHERE id = ?
+      `).bind(now, now, existing.id).run();
+    } else {
+      await db.prepare(`
+        INSERT INTO notification_recipients (
+          id, notification_id, user_id, delivery_status, delivered_at, read_at, created_at, updated_at
+        ) VALUES (?, ?, ?, 'delivered', ?, ?, ?, ?)
+      `).bind(`nr_${crypto.randomUUID().replace(/-/g, '')}`, notificationId, studentId, now, now, now, now).run().catch(() => {});
+    }
   }
 
   await db.prepare(`
@@ -238,10 +249,21 @@ export async function markAllNotificationsRead(db, studentId) {
           ON CONFLICT(notification_id, user_id) DO UPDATE SET read_at = excluded.read_at, updated_at = excluded.updated_at
         `).bind(`nr_${crypto.randomUUID().replace(/-/g, '')}`, notif.id, studentId, now, now, now, now).run();
       } catch (nrSingleErr) {
-        await db.prepare(`
-          UPDATE notification_recipients SET read_at = ?, updated_at = ?
-          WHERE notification_id = ? AND user_id = ?
-        `).bind(now, now, notif.id, studentId).run().catch(() => {});
+        const existing = await db.prepare(`
+          SELECT id FROM notification_recipients WHERE notification_id = ? AND user_id = ? LIMIT 1
+        `).bind(notif.id, studentId).first().catch(() => null);
+        if (existing?.id) {
+          await db.prepare(`
+            UPDATE notification_recipients SET read_at = ?, updated_at = ?
+            WHERE id = ?
+          `).bind(now, now, existing.id).run().catch(() => {});
+        } else {
+          await db.prepare(`
+            INSERT INTO notification_recipients (
+              id, notification_id, user_id, delivery_status, delivered_at, read_at, created_at, updated_at
+            ) VALUES (?, ?, ?, 'delivered', ?, ?, ?, ?)
+          `).bind(`nr_${crypto.randomUUID().replace(/-/g, '')}`, notif.id, studentId, now, now, now, now).run().catch(() => {});
+        }
       }
     }
   } catch (bulkErr) {

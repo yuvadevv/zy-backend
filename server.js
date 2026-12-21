@@ -4,9 +4,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-// Load .env file automatically
+import { resolveRuntimeEnv, getEnvFileName, validateStagingEnv, validateStagingManifest } from './backend/worker/src/config/envGuard.js';
+
+// Load .env.staging (for staging) or .env (for dev/prod) automatically
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const envPath = path.join(__dirname, '.env');
+const runtimeEnv = resolveRuntimeEnv(process.env);
+const envPath = path.join(__dirname, getEnvFileName(runtimeEnv));
 if (fs.existsSync(envPath)) {
   try {
     if (typeof process.loadEnvFile === 'function') {
@@ -32,6 +35,18 @@ import worker from './backend/worker/src/index.js';
 import { createRemoteD1 } from './backend/worker/src/adapters/remoteD1.js';
 import { createRemoteR2 } from './backend/worker/src/adapters/remoteR2.js';
 
+if (runtimeEnv === 'staging') {
+  validateStagingEnv(process.env);
+  const manifestPath = process.env.STAGING_MANIFEST_PATH
+    ? path.resolve(__dirname, process.env.STAGING_MANIFEST_PATH)
+    : path.join(__dirname, 'staging.manifest.json');
+  if (!fs.existsSync(manifestPath)) {
+    throw new Error(`Staging startup aborted: staging resource manifest not found at ${manifestPath}`);
+  }
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+  validateStagingManifest(process.env, manifest);
+}
+
 const PORT = process.env.PORT || 8500;
 
 const env = {
@@ -40,15 +55,15 @@ const env = {
     databaseId: process.env.CLOUDFLARE_DATABASE_ID,
     apiToken: process.env.CLOUDFLARE_D1_API_TOKEN
   }),
-  DOCUMENTS: createRemoteR2(process.env.R2_DOCUMENTS_BUCKET || 'blintzy-documents-dev', {
+  DOCUMENTS: createRemoteR2(runtimeEnv === 'staging' ? process.env.R2_DOCUMENTS_BUCKET : (process.env.R2_DOCUMENTS_BUCKET || 'blintzy-documents-dev'), {
     accountId: process.env.CLOUDFLARE_ACCOUNT_ID,
     apiToken: process.env.CLOUDFLARE_R2_API_TOKEN
   }),
-  CUSTOM_UPLOADS: createRemoteR2(process.env.R2_BUCKET_NAME_CUSTOM_UPLOADS || 'blintzy-documents-dev', {
+  CUSTOM_UPLOADS: createRemoteR2(runtimeEnv === 'staging' ? process.env.R2_BUCKET_NAME_CUSTOM_UPLOADS : (process.env.R2_BUCKET_NAME_CUSTOM_UPLOADS || 'blintzy-documents-dev'), {
     accountId: process.env.CLOUDFLARE_ACCOUNT_ID,
     apiToken: process.env.CLOUDFLARE_R2_API_TOKEN
   }),
-  PUBLIC_MEDIA: createRemoteR2(process.env.R2_PUBLIC_MEDIA_BUCKET || 'blintzy-public-media-preview', {
+  PUBLIC_MEDIA: createRemoteR2(runtimeEnv === 'staging' ? process.env.R2_PUBLIC_MEDIA_BUCKET : (process.env.R2_PUBLIC_MEDIA_BUCKET || 'blintzy-public-media-preview'), {
     accountId: process.env.CLOUDFLARE_ACCOUNT_ID,
     apiToken: process.env.CLOUDFLARE_R2_API_TOKEN
   }),

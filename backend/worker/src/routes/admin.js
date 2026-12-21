@@ -447,7 +447,7 @@ export async function handleAdminPatchPaymentGateway(request, env, context) {
        setting_value = excluded.setting_value, 
        updated_by = excluded.updated_by, 
        updated_at = excluded.updated_at`
-    ).bind(JSON.stringify(nextConfig), context.user.id, Date.now()).run();
+    ).bind(JSON.stringify(nextConfig), context.admin?.id || 'admin', Date.now()).run();
     
     // Log audit
     await env.DB.prepare(
@@ -455,7 +455,7 @@ export async function handleAdminPatchPaymentGateway(request, env, context) {
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).bind(
       `log_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
-      context.user.id,
+      context.admin?.id || 'admin',
       context.user.role || "ADMIN",
       "updated",
       "payment_gateway",
@@ -732,5 +732,171 @@ export async function handleAdminPatchOversizedRequestStatus(request, env, conte
     return successResponse({ success: true });
   } catch (err) {
     return errorResponse('SERVER_ERROR', err.message, 500);
+  }
+}
+
+export async function handleAdminGetCollections(request, env) {
+  try {
+    const url = new URL(request.url);
+    const search = (url.searchParams.get('search') || '').trim();
+    const businessType = (url.searchParams.get('business_type') || '').trim();
+    const status = (url.searchParams.get('status') || '').trim();
+
+    let ticketWhere = '1=1';
+    const ticketParams = [];
+    if (businessType) {
+      ticketWhere += ' AND business_type = ?';
+      ticketParams.push(businessType);
+    }
+    if (status) {
+      ticketWhere += ' AND status = ?';
+      ticketParams.push(status);
+    }
+    if (search) {
+      ticketWhere += ' AND (order_public_id LIKE ? OR manual_code LIKE ? OR vendor_id LIKE ?)';
+      ticketParams.push(`%${search}%`, `%${search}%`, `%${search}%`);
+    }
+
+    const tickets = await env.DB.prepare(`
+      SELECT id, order_id, order_public_id, business_type, vendor_id, student_id,
+             manual_code, status, redeemed_at, redeemed_by_vendor_id, redeemed_by_staff_id,
+             verification_method, created_at
+      FROM collection_tickets
+      WHERE ${ticketWhere}
+      ORDER BY created_at DESC
+      LIMIT 100
+    `).bind(...ticketParams).all().catch(() => ({ results: [] }));
+
+    const auditLogs = await env.DB.prepare(`
+      SELECT id, ticket_id, order_id, business_type, vendor_id, staff_id,
+             result, reason, verification_method, created_at
+      FROM collection_audit_logs
+      ORDER BY created_at DESC
+      LIMIT 100
+    `).all().catch(() => ({ results: [] }));
+
+    return successResponse({
+      tickets: tickets.results || [],
+      auditLogs: auditLogs.results || []
+    });
+  } catch (err) {
+    console.error('Admin Get Collections Error:', err);
+    return errorResponse('SERVER_ERROR', 'Failed to fetch collection records', 500);
+  }
+}
+
+export async function handleAdminGetMessOverview(request, env) {
+  try {
+    const url = new URL(request.url);
+    const search = (url.searchParams.get('search') || '').trim();
+    const vendorId = (url.searchParams.get('vendorId') || '').trim();
+    const mealType = (url.searchParams.get('mealType') || '').trim();
+    const paymentMethod = (url.searchParams.get('paymentMethod') || '').trim();
+    const bookingStatus = (url.searchParams.get('bookingStatus') || '').trim();
+
+    let where = '1=1';
+    const params = [];
+    if (vendorId) { where += ' AND vendor_id = ?'; params.push(vendorId); }
+    if (mealType) { where += ' AND meal_type = ?'; params.push(mealType); }
+    if (paymentMethod) { where += ' AND payment_method = ?'; params.push(paymentMethod); }
+    if (bookingStatus) { where += ' AND booking_status = ?'; params.push(bookingStatus); }
+    if (search) {
+      where += ' AND (booking_number LIKE ? OR student_id LIKE ?)';
+      params.push(`%${search}%`, `%${search}%`);
+    }
+
+    const summary = await env.DB.prepare(`
+      SELECT
+        COUNT(*) as totalBookings,
+        SUM(CASE WHEN payment_status = 'paid' THEN 1 ELSE 0 END) as paidBookings,
+        SUM(CASE WHEN payment_status != 'paid' AND booking_status NOT IN ('cancelled', 'expired') THEN 1 ELSE 0 END) as unpaidBookings,
+        COALESCE(SUM(CASE WHEN booking_status NOT IN ('cancelled', 'expired') THEN quantity ELSE 0 END), 0) as totalPlates,
+        COALESCE(SUM(CASE WHEN payment_status = 'paid' AND booking_status NOT IN ('cancelled', 'expired') THEN total_amount ELSE 0 END), 0) as paidRevenue,
+        COALESCE(SUM(CASE WHEN payment_method = 'ONLINE_UPI' AND payment_status = 'paid' AND booking_status NOT IN ('cancelled', 'expired') THEN total_amount ELSE 0 END), 0) as onlinePaidRevenue,
+        COALESCE(SUM(CASE WHEN payment_method = 'CASH_AT_COUNTER' AND payment_status = 'paid' AND booking_status NOT IN ('cancelled', 'expired') THEN total_amount ELSE 0 END), 0) as cashPaidRevenue,
+        COALESCE(SUM(CASE WHEN payment_method = 'CASH_AT_COUNTER' AND payment_status = 'pending' AND booking_status NOT IN ('cancelled', 'expired') THEN total_amount ELSE 0 END), 0) as pendingCashAmount,
+        SUM(CASE WHEN booking_status = 'cancelled' THEN 1 ELSE 0 END) as cancelledBookings,
+        SUM(CASE WHEN booking_status = 'expired' THEN 1 ELSE 0 END) as expiredBookings
+      FROM mess_bookings
+      WHERE ${where}
+    `).bind(...params).first().catch(() => null);
+
+    const bookings = await env.DB.prepare(`
+      SELECT * FROM mess_bookings WHERE ${where} ORDER BY created_at DESC LIMIT 100
+    `).bind(...params).all().catch(() => ({ results: [] }));
+
+    const dailyTrends = await env.DB.prepare(`
+      SELECT meal_date, COUNT(*) as bookings, COALESCE(SUM(quantity), 0) as plates,
+             COALESCE(SUM(CASE WHEN payment_status = 'paid' AND booking_status NOT IN ('cancelled', 'expired') THEN total_amount ELSE 0 END), 0) as paidRevenue
+      FROM mess_bookings
+      WHERE ${where}
+      GROUP BY meal_date
+      ORDER BY meal_date DESC
+      LIMIT 14
+    `).bind(...params).all().catch(() => ({ results: [] }));
+
+    const schedules = await env.DB.prepare(`
+      SELECT id, vendor_id, meal_date, meal_type, price, capacity_limit, booked_count, is_active, cancellation_enabled, cancellation_cutoff_mins
+      FROM food_mess_schedules
+      ORDER BY meal_date DESC LIMIT 50
+    `).all().catch(() => ({ results: [] }));
+
+    return successResponse({
+      summary: summary || {
+        totalBookings: 0, paidBookings: 0, unpaidBookings: 0, totalPlates: 0,
+        paidRevenue: 0, onlinePaidRevenue: 0, cashPaidRevenue: 0,
+        pendingCashAmount: 0, cancelledBookings: 0, expiredBookings: 0
+      },
+      bookings: bookings.results || [],
+      dailyTrends: dailyTrends.results || [],
+      schedules: schedules.results || []
+    });
+  } catch (err) {
+    console.error('Admin Get Mess Overview Error:', err);
+    return errorResponse('SERVER_ERROR', 'Failed to fetch mess overview', 500);
+  }
+}
+
+export async function handleAdminPatchMessSchedule(request, env, context, scheduleId) {
+  try {
+    const body = await request.json().catch(() => ({}));
+    const existing = await env.DB.prepare(`SELECT * FROM food_mess_schedules WHERE id = ? LIMIT 1`).bind(scheduleId).first();
+    if (!existing) return errorResponse('NOT_FOUND', 'Mess schedule not found', 404);
+
+    const nextCapacity = body.capacity_limit !== undefined ? parseInt(body.capacity_limit, 10) : existing.capacity_limit;
+    if (Number.isNaN(nextCapacity) || nextCapacity < (existing.booked_count || 0)) {
+      return errorResponse('CONFLICT', 'Cannot reduce capacity below existing booked_count.', 409);
+    }
+
+    const nextActive = body.is_active !== undefined ? (body.is_active ? 1 : 0) : existing.is_active;
+    await env.DB.prepare(`
+      UPDATE food_mess_schedules SET capacity_limit = ?, is_active = ? WHERE id = ?
+    `).bind(nextCapacity, nextActive, scheduleId).run();
+
+    await env.DB.prepare(`
+      INSERT INTO audit_logs (id, admin_id, action, target_type, target_id, details, created_at)
+      VALUES (?, ?, 'MESS_SCHEDULE_UPDATE', 'food_mess_schedules', ?, ?, ?)
+    `).bind(
+      `aud_${crypto.randomUUID().replace(/-/g, '')}`,
+      context.admin?.id || 'admin',
+      scheduleId,
+      JSON.stringify({ before: { capacity_limit: existing.capacity_limit, is_active: existing.is_active }, after: { capacity_limit: nextCapacity, is_active: nextActive } }),
+      Date.now()
+    ).run().catch(() => {});
+
+    return successResponse({ success: true, scheduleId, capacity_limit: nextCapacity, is_active: nextActive });
+  } catch (err) {
+    console.error('Admin Patch Mess Schedule Error:', err);
+    return errorResponse('SERVER_ERROR', 'Failed to update mess schedule', 500);
+  }
+}
+
+export async function handleAdminGetMessAudit(request, env) {
+  try {
+    const history = await env.DB.prepare(`SELECT * FROM mess_booking_history ORDER BY created_at DESC LIMIT 100`).all().catch(() => ({ results: [] }));
+    const adminLogs = await env.DB.prepare(`SELECT * FROM audit_logs WHERE target_type = 'food_mess_schedules' ORDER BY created_at DESC LIMIT 100`).all().catch(() => ({ results: [] }));
+    return successResponse({ bookingHistory: history.results || [], adminAuditLogs: adminLogs.results || [] });
+  } catch {
+    return errorResponse('SERVER_ERROR', 'Failed to fetch mess audit logs', 500);
   }
 }

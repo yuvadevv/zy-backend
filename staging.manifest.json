@@ -1,0 +1,11 @@
+{
+  "cloudflareAccountId": "8ee60119c833acd3b9abf8ad6c247268",
+  "d1DatabaseId": "43ac468d-4f6f-4399-9871-598a9608833b",
+  "r2Buckets": {
+    "documents": "blintzy-documents-staging",
+    "customUploads": "blintzy-uploads-staging",
+    "publicMedia": "blintzy-public-media-staging"
+  },
+  "supabaseUrl": "https://uteszesxdvdduraaltvh.supabase.co",
+  "razorpayKeyPrefix": "rzp_test_"
+}

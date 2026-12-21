@@ -985,7 +985,7 @@ export async function getExports(db, type, params = {}) {
   if (results.results.length === 0) return '';
   const headers = Object.keys(results.results[0]).join(',');
   const rows = results.results.map(row => Object.values(row).map(v => `"${String(v || '').replace(/"/g, '""')}"`).join(','));
-  return [headers, ...rows].join('\\n');
+  return [headers, ...rows].join('\n');
 }
 
 export async function getPublicStatus(db) {
