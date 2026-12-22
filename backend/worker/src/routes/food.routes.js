@@ -1,4 +1,6 @@
 import { Router } from '../core/Router.js';
+import { submitFoodUtrPayment } from '../services/foodUpiService.js';
+import { successResponse } from '../utils/response.js';
 import { cachedResponse } from '../utils/cache.js';
 import { 
   handleGetFoodProducts,
@@ -214,6 +216,20 @@ foodRouter.post('/orders/create', requireStudentAuth, handleCreateFoodOrder);
 foodRouter.post('/orders', requireStudentAuth, handleCreateFoodOrder); // Alias for RESTful POST /orders
 foodRouter.post('/order/create', requireStudentAuth, handleCreateFoodOrder); // Alias for singular route
 foodRouter.post('/orders/verify-payment', requireStudentAuth, handleVerifyFoodPayment);
+foodRouter.post('/orders/:id/upi-utr', requireStudentAuth, async (req, env, ctx) => {
+  try {
+    const { utr, screenshotUrl } = await req.json();
+    const payment = await submitFoodUtrPayment(env.DB, {
+      studentId: ctx.user.id,
+      orderId: req.params.id,
+      utr,
+      screenshotUrl
+    });
+    return successResponse({ payment }, 201);
+  } catch (err) {
+    return errorResponse(err.code || 'BAD_REQUEST', err.message, err.status || 400);
+  }
+});
 foodRouter.get('/orders', requireStudentAuth, handleGetFoodOrders);
 foodRouter.get('/orders/:id', requireStudentAuth, (req, env, ctx) => handleGetStudentFoodOrderById(req, env, ctx, req.params.id));
 foodRouter.get('/checkouts/:id', requireStudentAuth, (req, env, ctx) => handleGetFoodCheckoutById(req, env, ctx, req.params.id));

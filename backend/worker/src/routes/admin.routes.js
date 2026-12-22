@@ -1,4 +1,6 @@
 import { Router } from '../core/Router.js';
+import { listFoodUtrPayments, reviewFoodUtrPayment } from '../services/foodUpiService.js';
+import { successResponse, errorResponse } from '../utils/response.js';
 import { verifyAdminAuth, requirePermission } from '../middleware/adminAuth.js';
 import {
   handleAdminGetOrders,
@@ -315,6 +317,24 @@ adminRouter.patch('/food/orders/:id/cancel', perm('orders.edit'), (req, env, ctx
 adminRouter.patch('/food/orders/:id/status', perm('orders.edit'), (req, env, ctx) => handleAdminPatchFoodOrderStatus(req, env, ctx, req.params.id));
 
 adminRouter.get('/food/reconciliation', perm('financials.view'), handleAdminGetFoodReconciliation);
+adminRouter.get('/food/upi-payments', perm('financials.view'), async (req, env) => {
+  const status = new URL(req.url).searchParams.get('status') || 'PENDING_VERIFICATION';
+  return successResponse({ payments: await listFoodUtrPayments(env.DB, status) });
+});
+adminRouter.post('/food/upi-payments/:paymentId/review', perm('financials.edit'), async (req, env, ctx) => {
+  try {
+    const { decision, reason } = await req.json();
+    const res = await reviewFoodUtrPayment(env.DB, {
+      paymentId: req.params.paymentId,
+      decision,
+      reason,
+      adminId: ctx.admin?.id || 'admin'
+    });
+    return successResponse(res);
+  } catch (err) {
+    return errorResponse(err.code || 'BAD_REQUEST', err.message, err.status || 400);
+  }
+});
 adminRouter.post('/food/reconciliation/settle', perm('financials.edit'), handleAdminPostFoodSettlement);
 
 adminRouter.get('/food/analytics', perm('analytics.view'), handleAdminGetFoodAnalytics);

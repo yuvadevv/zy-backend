@@ -79,6 +79,22 @@ export async function verifyAuth(request, env) {
 
     const userId = payload.sub.toLowerCase();
     trackActivity(env, userId);
+    if (env.DB) {
+      const displayName =
+        payload.user_metadata?.full_name ||
+        payload.user_metadata?.name ||
+        (payload.email ? payload.email.split('@')[0] : 'Student');
+      env.DB.prepare(`
+        INSERT INTO students (id, email, name, created_at)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          email = COALESCE(NULLIF(students.email, ''), excluded.email),
+          name = COALESCE(NULLIF(students.name, ''), excluded.name)
+      `)
+        .bind(userId, payload.email || '', displayName, Date.now())
+        .run()
+        .catch(() => {});
+    }
 
     return {
       context: {

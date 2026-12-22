@@ -34,9 +34,8 @@ export async function getStudentByUserId(db, userId) {
     return result;
   } catch (e) {
     const stmt = db.prepare(`
-      SELECT s.id, s.name, s.roll_number, s.phone, s.email, s.avatar_url, s.academic_profile_completed,
-             s.college_id, s.branch_id, s.study_year_id as year, s.semester_id as semester, s.section,
-             s.section as section_name, s.block_id, s.classroom_id
+      SELECT s.id, s.name, s.roll_number, s.phone, s.email,
+             s.college_id, s.branch_id, s.study_year_id as year, s.semester_id as semester
       FROM students s
       WHERE s.id = ?
     `).bind(userId);
