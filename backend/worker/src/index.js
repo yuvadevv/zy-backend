@@ -123,19 +123,19 @@ const ensureDefaultBanners = async (env) => {
   await initPromise;
 };
 
+import { applyCors } from './config/cors.js';
+
 export default {
   async fetch(request, env, ctx) {
-    const origin = request.headers.get('Origin') || 'http://localhost:3000';
+    const origin = request.headers.get('Origin');
     if (request.method === 'OPTIONS') {
-      return new Response(null, {
-        headers: {
-          'Access-Control-Allow-Origin': origin,
-          'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
-          'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Requested-With, Cookie, X-Vendor-ID',
-          'Access-Control-Allow-Credentials': 'true',
-          'Access-Control-Max-Age': '86400',
-        },
+      const preflight = new Headers({
+        'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
+        'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Requested-With, Cookie, X-Vendor-ID',
+        'Access-Control-Max-Age': '86400',
       });
+      applyCors(preflight, origin, env);
+      return new Response(null, { headers: preflight });
     }
 
     // 2. Ensure initial defaults (skipped in pre-migrated staging to avoid ~100 cold-start D1 REST queries)
@@ -157,16 +157,14 @@ export default {
       }
     } catch (err) {
       console.error('Unhandled Worker Error:', err);
-      response = errorResponse('INTERNAL_ERROR', err.message || 'Internal server error', 500);
+      response = errorResponse('INTERNAL_ERROR', env.ENVIRONMENT === 'development' ? (err.message || 'Internal server error') : 'Internal server error', 500);
     }
 
     // 4. Inject CORS headers on final response
     const corsHeaders = new Headers(response.headers);
-    const finalOrigin = request.headers.get('Origin') || 'http://localhost:3000';
-    corsHeaders.set('Access-Control-Allow-Origin', finalOrigin);
     corsHeaders.set('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
     corsHeaders.set('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With, Cookie, X-Vendor-ID');
-    corsHeaders.set('Access-Control-Allow-Credentials', 'true');
+    applyCors(corsHeaders, origin, env);
 
     return new Response(response.body, {
       status: response.status,

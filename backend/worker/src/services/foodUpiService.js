@@ -6,7 +6,7 @@ export async function submitFoodUtrPayment(db, { studentId, orderId, utr, screen
     throw Object.assign(new Error('Valid UTR is required'), { status: 400, code: 'BAD_REQUEST' });
   }
   const order = await db
-    .prepare('SELECT id, student_id, total_amount, payment_status FROM food_orders WHERE id = ? AND student_id = ? LIMIT 1')
+    .prepare('SELECT id, student_id, grand_total, payment_status FROM food_orders WHERE id = ? AND student_id = ? LIMIT 1')
     .bind(orderId, studentId)
     .first();
   if (!order) {
@@ -27,7 +27,7 @@ export async function submitFoodUtrPayment(db, { studentId, orderId, utr, screen
       `INSERT INTO food_upi_payments (id, order_id, student_id, amount_inr, utr, screenshot_url, status, created_at, updated_at)
        VALUES (?, ?, ?, ?, ?, ?, 'PENDING_VERIFICATION', ?, ?)`
     )
-    .bind(id, orderId, studentId, Number(order.total_amount || 0), cleanUtr, screenshotUrl || null, now, now)
+    .bind(id, orderId, studentId, Number(order.grand_total || 0), cleanUtr, screenshotUrl || null, now, now)
     .run();
 
   await db
@@ -62,7 +62,7 @@ export async function reviewFoodUtrPayment(db, { paymentId, decision, reason, ad
       .bind(adminId, now, now, paymentId)
       .run();
     await db
-      .prepare("UPDATE food_orders SET payment_status = 'paid', updated_at = ? WHERE id = ?")
+      .prepare("UPDATE food_orders SET payment_status = 'paid', order_status = 'confirmed', updated_at = ? WHERE id = ?")
       .bind(now, payment.order_id)
       .run();
   } else if (decision === 'REJECT') {
@@ -71,7 +71,7 @@ export async function reviewFoodUtrPayment(db, { paymentId, decision, reason, ad
       .bind(adminId, now, reason || 'UTR verification failed', now, paymentId)
       .run();
     await db
-      .prepare("UPDATE food_orders SET payment_status = 'failed', status = 'cancelled', updated_at = ? WHERE id = ?")
+      .prepare("UPDATE food_orders SET payment_status = 'failed', order_status = 'cancelled', updated_at = ? WHERE id = ?")
       .bind(now, payment.order_id)
       .run();
   } else {

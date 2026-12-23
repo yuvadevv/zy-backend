@@ -28,7 +28,7 @@ export async function verifyAdminAuth(request, env) {
 
   const token = authHeader.split(' ')[1];
 
-  if (token === 'dev_admin' && env.ENVIRONMENT !== 'production') {
+  if (token === 'dev_admin' && env.ENVIRONMENT === 'development') {
     return {
       context: {
         admin: { id: 'admin_dev', email: 'admin@blintzy.com', role: 'super_admin', permissions: ['*'], scopes: [] },

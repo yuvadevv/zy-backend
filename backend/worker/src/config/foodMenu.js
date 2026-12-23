@@ -474,6 +474,7 @@ export async function validateAndPriceFoodOrder(dbOrItems, rawItemsOrVendorId, r
   }
 
   let resolvedVendorId = vendorIdParam || null;
+  let lastVendorMeta = null;
   let validatedItems = [];
   let subtotal = 0;
 
@@ -494,13 +495,25 @@ export async function validateAndPriceFoodOrder(dbOrItems, rawItemsOrVendorId, r
     if (db) {
       try {
         const row = await db.prepare(`
-          SELECT m.*, v.name as vendor_name, v.counter_location, v.status as vendor_status
+          SELECT m.*, v.id as vendor_row_id, v.name as vendor_name, v.counter_location, v.status as vendor_status,
+                 v.is_accepting_orders as vendor_accepting
           FROM food_menu_items m
           LEFT JOIN food_vendors v ON m.vendor_id = v.id
           WHERE m.id = ?
         `).bind(productId).first();
 
         if (row) {
+          // The item MUST belong to a real, active vendor that is accepting orders.
+          // (Previously a missing vendor fell through as "active" with hard-coded CHOPSTICKS details.)
+          if (!row.vendor_row_id) {
+            return { success: false, error: `Item "${row.name}" is not linked to a vendor and cannot be ordered.` };
+          }
+          if (row.vendor_status !== 'active') {
+            return { success: false, error: `${row.vendor_name || 'This vendor'} is currently unavailable.` };
+          }
+          if (row.vendor_accepting === 0) {
+            return { success: false, error: `${row.vendor_name || 'This vendor'} is not accepting orders right now.` };
+          }
           catalogueProduct = {
             id: row.id,
             name: row.name,
@@ -508,18 +521,20 @@ export async function validateAndPriceFoodOrder(dbOrItems, rawItemsOrVendorId, r
             dietary: row.dietary,
             price: row.price,
             stock: row.stock,
-            isAvailable: row.is_available === 1 && (row.vendor_status === 'active' || !row.vendor_status),
+            isAvailable: row.is_available === 1,
             vendorId: row.vendor_id,
-            vendorName: row.vendor_name || 'CHOPSTICKS',
-            counterLocation: row.counter_location || 'Chopsticks Counter (Main Food Court)'
+            vendorName: row.vendor_name,
+            counterLocation: row.counter_location || `${row.vendor_name} Counter`
           };
         }
       } catch (err) {
         console.error('Error fetching menu item from DB:', err);
+        return { success: false, error: 'The menu is temporarily unavailable. Please try again in a moment.' };
       }
     }
 
-    if (!catalogueProduct) {
+    // Static catalogue is ONLY for DB-less unit tests; with a database the DB is the single source of truth
+    if (!catalogueProduct && !db) {
       catalogueProduct = CHOPSTICKS_MENU_ITEMS.find((p) => p.id === productId);
     }
 
@@ -527,6 +542,7 @@ export async function validateAndPriceFoodOrder(dbOrItems, rawItemsOrVendorId, r
       return { success: false, error: `Food product "${productId}" not found in campus menu.` };
     }
 
+    lastVendorMeta = { id: catalogueProduct.vendorId, name: catalogueProduct.vendorName, counterLocation: catalogueProduct.counterLocation };
     if (!resolvedVendorId) {
       resolvedVendorId = catalogueProduct.vendorId;
     } else if (resolvedVendorId !== catalogueProduct.vendorId) {
@@ -560,7 +576,7 @@ export async function validateAndPriceFoodOrder(dbOrItems, rawItemsOrVendorId, r
     });
   }
 
-  const vendorObj = Object.values(FOOD_VENDORS).find((v) => v.id === resolvedVendorId) || FOOD_VENDORS.CHOPSTICKS;
+  const vendorObj = (db && lastVendorMeta) ? lastVendorMeta : (Object.values(FOOD_VENDORS).find((v) => v.id === resolvedVendorId) || FOOD_VENDORS.CHOPSTICKS);
 
   return {
     success: true,
@@ -614,13 +630,25 @@ export async function validateAndPriceFoodMultiOrder(dbOrItems, rawItemsOrNothin
     if (db) {
       try {
         const row = await db.prepare(`
-          SELECT m.*, v.name as vendor_name, v.counter_location, v.status as vendor_status
+          SELECT m.*, v.id as vendor_row_id, v.name as vendor_name, v.counter_location, v.status as vendor_status,
+                 v.is_accepting_orders as vendor_accepting
           FROM food_menu_items m
           LEFT JOIN food_vendors v ON m.vendor_id = v.id
           WHERE m.id = ?
         `).bind(productId).first();
 
         if (row) {
+          // The item MUST belong to a real, active vendor that is accepting orders.
+          // (Previously a missing vendor fell through as "active" with hard-coded CHOPSTICKS details.)
+          if (!row.vendor_row_id) {
+            return { success: false, error: `Item "${row.name}" is not linked to a vendor and cannot be ordered.` };
+          }
+          if (row.vendor_status !== 'active') {
+            return { success: false, error: `${row.vendor_name || 'This vendor'} is currently unavailable.` };
+          }
+          if (row.vendor_accepting === 0) {
+            return { success: false, error: `${row.vendor_name || 'This vendor'} is not accepting orders right now.` };
+          }
           catalogueProduct = {
             id: row.id,
             name: row.name,
@@ -628,18 +656,20 @@ export async function validateAndPriceFoodMultiOrder(dbOrItems, rawItemsOrNothin
             dietary: row.dietary,
             price: row.price,
             stock: row.stock,
-            isAvailable: row.is_available === 1 && (row.vendor_status === 'active' || !row.vendor_status),
+            isAvailable: row.is_available === 1,
             vendorId: row.vendor_id,
-            vendorName: row.vendor_name || 'CHOPSTICKS',
-            counterLocation: row.counter_location || 'Chopsticks Counter (Main Food Court)'
+            vendorName: row.vendor_name,
+            counterLocation: row.counter_location || `${row.vendor_name} Counter`
           };
         }
       } catch (err) {
         console.error('Error fetching menu item from DB in multi-order:', err);
+        return { success: false, error: 'The menu is temporarily unavailable. Please try again in a moment.' };
       }
     }
 
-    if (!catalogueProduct) {
+    // Static catalogue is ONLY for DB-less unit tests; with a database the DB is the single source of truth
+    if (!catalogueProduct && !db) {
       catalogueProduct = CHOPSTICKS_MENU_ITEMS.find((p) => p.id === productId);
     }
 
@@ -674,11 +704,15 @@ export async function validateAndPriceFoodMultiOrder(dbOrItems, rawItemsOrNothin
 
     const vId = catalogueProduct.vendorId;
     if (!vendorGroupsMap.has(vId)) {
-      const vendorObj = Object.values(FOOD_VENDORS).find((v) => v.id === vId) || {
+      const vendorObj = db ? {
         id: vId,
         name: catalogueProduct.vendorName,
         counterLocation: catalogueProduct.counterLocation,
-      };
+      } : (Object.values(FOOD_VENDORS).find((v) => v.id === vId) || {
+        id: vId,
+        name: catalogueProduct.vendorName,
+        counterLocation: catalogueProduct.counterLocation,
+      });
 
       vendorGroupsMap.set(vId, {
         vendorId: vId,

@@ -39,17 +39,17 @@ test('food UPI UTR: submission, duplicate UTR block, admin approve/reject & idem
     CREATE TABLE food_orders (
       id TEXT PRIMARY KEY,
       student_id TEXT NOT NULL,
-      total_amount INTEGER NOT NULL,
+      grand_total INTEGER NOT NULL,
       payment_status TEXT NOT NULL,
-      status TEXT NOT NULL,
+      order_status TEXT NOT NULL,
       updated_at INTEGER NOT NULL
     );
   `);
   const sqlUtr = fs.readFileSync(new URL('../database/migrations/0019_kreya_food_upi_utr.sql', import.meta.url), 'utf8');
   sqlite.exec(sqlUtr);
   const now = Date.now();
-  sqlite.prepare("INSERT INTO food_orders (id, student_id, total_amount, payment_status, status, updated_at) VALUES ('fo_1', 'stu1', 150, 'pending', 'placed', ?)").run(now);
-  sqlite.prepare("INSERT INTO food_orders (id, student_id, total_amount, payment_status, status, updated_at) VALUES ('fo_2', 'stu2', 200, 'pending', 'placed', ?)").run(now);
+  sqlite.prepare("INSERT INTO food_orders (id, student_id, grand_total, payment_status, order_status, updated_at) VALUES ('fo_1', 'stu1', 150, 'pending', 'placed', ?)").run(now);
+  sqlite.prepare("INSERT INTO food_orders (id, student_id, grand_total, payment_status, order_status, updated_at) VALUES ('fo_2', 'stu2', 200, 'pending', 'placed', ?)").run(now);
   const db = createD1Adapter(sqlite);
 
   const p1 = await submitFoodUtrPayment(db, { studentId: 'stu1', orderId: 'fo_1', utr: 'FOODUTR12345' });
@@ -75,7 +75,7 @@ test('food UPI UTR: submission, duplicate UTR block, admin approve/reject & idem
   const p2 = await submitFoodUtrPayment(db, { studentId: 'stu2', orderId: 'fo_2', utr: 'FOODUTR99999' });
   const rej = await reviewFoodUtrPayment(db, { paymentId: p2.id, decision: 'REJECT', reason: 'Mismatch', adminId: 'adm1' });
   assert.equal(rej.payment.status, 'REJECTED');
-  const fo2 = await db.prepare("SELECT payment_status, status FROM food_orders WHERE id = 'fo_2'").first();
+  const fo2 = await db.prepare("SELECT payment_status, order_status FROM food_orders WHERE id = 'fo_2'").first();
   assert.equal(fo2.payment_status, 'failed');
-  assert.equal(fo2.status, 'cancelled');
+  assert.equal(fo2.order_status, 'cancelled');
 });

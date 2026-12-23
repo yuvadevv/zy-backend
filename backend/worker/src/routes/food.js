@@ -14,6 +14,7 @@ import { PaymentProvider } from '../services/paymentProvider.js';
 import { sendTransactionalPushToStudent } from './pushNotifications.js';
 import { sendUnifiedNotification } from '../services/notificationService.js';
 import { issueCollectionTicket } from '../services/ticketService.js';
+import { settleFoodPayment, cancelFailedPaymentForStudent, FOOD_PAYMENT_EXPIRY_MS } from '../services/foodPaymentService.js';
 
 let foodTablesInitialized = false;
 let foodTablesInitPromise = null;
@@ -201,15 +202,19 @@ export async function ensureFoodTables(db) {
     if (!existingStall) {
       await db.prepare(`
         INSERT INTO food_vendors (id, name, counter_location, contact, status, opening_hours, created_at, updated_at)
-        VALUES ('vendor_canteen_stall', 'Campus Canteen Stall', 'Counter 1 (Main Food Court)', '+91 98765 43210', 'active', '8:00 AM - 10:00 PM', ?, ?)
+        VALUES ('vendor_canteen_stall', 'CHOPSTICKS', 'Counter 1 (Main Food Court)', '+91 98765 43210', 'active', '8:00 AM - 10:00 PM', ?, ?)
       `).bind(now, now).run();
+    } else {
+      await db.prepare(`UPDATE food_vendors SET name = 'CHOPSTICKS' WHERE id = 'vendor_canteen_stall'`).run();
     }
     const existingMess = await db.prepare(`SELECT id FROM food_vendors WHERE id = 'vendor_college_mess'`).first();
     if (!existingMess) {
       await db.prepare(`
         INSERT INTO food_vendors (id, name, counter_location, contact, status, opening_hours, created_at, updated_at)
-        VALUES ('vendor_college_mess', 'College Mess Dining', 'Dining Hall Counter', '+91 98765 43211', 'active', '7:30 AM - 9:30 PM', ?, ?)
+        VALUES ('vendor_college_mess', 'RCE MESS', 'Dining Hall Counter', '+91 98765 43211', 'active', '7:30 AM - 9:30 PM', ?, ?)
       `).bind(now, now).run();
+    } else {
+      await db.prepare(`UPDATE food_vendors SET name = 'RCE MESS' WHERE id = 'vendor_college_mess'`).run();
     }
 
     // Ensure all onboarding and enterprise columns exist on food_vendors
@@ -434,15 +439,16 @@ async function generateFoodOrderNumber(db) {
     const seqNum = seqResult?.last_sequence || Math.floor(100 + Math.random() * 900);
     return `${prefix}-${seqNum.toString().padStart(3, '0')}`;
   } catch (e) {
-    const rand = Math.floor(100 + Math.random() * 900);
-    return `${prefix}-${rand}`;
+    // Collision-safe fallback (never reuse a small random range: order_number is UNIQUE)
+    return `${prefix}-${Date.now().toString(36).toUpperCase()}${crypto.randomUUID().slice(0, 4).toUpperCase()}`;
   }
 }
 
 // Generate short 3-digit counter token e.g. F-108
 async function generateCounterToken(db) {
   try {
-    const todayPrefix = `TOKEN-FD-${new Date().toISOString().slice(0, 10)}`;
+    // Token counter resets at midnight IST (campus local time), not midnight UTC
+    const todayPrefix = `TOKEN-FD-${new Date(Date.now() + 5.5 * 3600 * 1000).toISOString().slice(0, 10)}`;
     const seqResult = await db.prepare(`
       INSERT INTO sequences (prefix_key, last_sequence)
       VALUES (?, 101)
@@ -551,8 +557,10 @@ export async function handleGetFoodProducts(request, env, context) {
     }
 
     // Only active and approved vendors
-    conditions.push("(v.status = 'active' OR v.status IS NULL)");
+    // (an item with no vendor row is NOT orderable, so it must not be shown either)
+    conditions.push("v.id IS NOT NULL AND v.status = 'active'");
     conditions.push("(v.onboarding_status = 'approved' OR v.onboarding_status IS NULL)");
+    conditions.push("COALESCE(v.is_accepting_orders, 1) = 1");
 
     const sql = `
       SELECT m.*, v.name as vendor_name, v.counter_location, v.status as vendor_status
@@ -860,6 +868,25 @@ export async function handleCreateFoodOrder(request, env, context) {
     const studentId = context.user.id;
     if (!studentId) return errorResponse('UNAUTHORIZED', 'Unauthorized', 401);
 
+    // Lazy cleanup: cancel expired payment-pending orders (older than 30 min) and restore stock
+    try {
+      const expiryThreshold = Date.now() - FOOD_PAYMENT_EXPIRY_MS;
+      const expiredOrders = await env.DB.prepare(
+        `SELECT id FROM food_orders WHERE order_status = 'payment_pending' AND created_at < ?`
+      ).bind(expiryThreshold).all();
+      for (const eo of (expiredOrders.results || [])) {
+        const items = await env.DB.prepare(`SELECT product_id, quantity FROM food_order_items WHERE order_id = ?`).bind(eo.id).all();
+        const stmts = [];
+        for (const it of (items.results || [])) {
+          stmts.push(env.DB.prepare(`UPDATE food_menu_items SET stock = stock + ?, is_available = 1, updated_at = ? WHERE id = ?`).bind(it.quantity, Date.now(), it.product_id));
+        }
+        stmts.push(env.DB.prepare(`UPDATE food_orders SET payment_status = 'failed', order_status = 'cancelled', updated_at = ? WHERE id = ?`).bind(Date.now(), eo.id));
+        await env.DB.batch(stmts).catch(() => {});
+      }
+    } catch (cleanupErr) {
+      console.warn('Expired order cleanup skipped:', cleanupErr?.message);
+    }
+
     // Strict Server-side Academic Profile Verification
     const academicVerification = await verifyStudentAcademicProfile(env.DB, studentId);
     if (!academicVerification.valid) {
@@ -893,8 +920,8 @@ export async function handleCreateFoodOrder(request, env, context) {
       }
 
       // Check if client is coming from main branch
-      const origin = (request.headers.get('origin') || request.headers.get('referer') || '').toLowerCase();
-      const isTestingClient = origin.includes('localhost') || origin.includes('127.0.0.1') || origin.includes('git-testing') || origin.includes('testing');
+      // Server-side environment only (client headers like Origin/Referer are spoofable and must never grant a bypass)
+      const isTestingClient = env.ENVIRONMENT === 'development' || env.BLINTZY_ENV === 'staging';
       
       if (isMainLocked && !isTestingClient) {
         const msg = fSettings.food_service_lock_message || 'Campus Food ordering is launching soon! Please check back later.';
@@ -972,7 +999,7 @@ export async function handleCreateFoodOrder(request, env, context) {
       initialOrderStatus = 'payment_pending';
 
       const provider = new PaymentProvider(env);
-      const isDevMock = env.PAYMENT_MODE === 'mock' && env.ENVIRONMENT !== 'production';
+      const isDevMock = env.PAYMENT_MODE === 'mock' && env.ENVIRONMENT === 'development';
 
       if (isDevMock) {
         razorpayOrderId = `mock_food_order_${internalCheckoutId.slice(4, 14)}_${Date.now()}`;
@@ -1063,7 +1090,7 @@ export async function handleCreateFoodOrder(request, env, context) {
       const tokenNumber = await generateCounterToken(env.DB);
 
       // Secure 6-digit random pickup code (Part 11)
-      const pickupOtp = Math.floor(100000 + Math.random() * 900000).toString();
+      const pickupOtp = (100000 + (crypto.getRandomValues(new Uint32Array(1))[0] % 900000)).toString();
       const pickupQrSecret = `pkr_${crypto.randomUUID().replace(/-/g, '')}`;
 
       statements.push(env.DB.prepare(`
@@ -1216,7 +1243,7 @@ export async function handleVerifyFoodPayment(request, env, context) {
     }
 
     const now = Date.now();
-    const isDevMock = env.PAYMENT_MODE === 'mock' && env.ENVIRONMENT !== 'production';
+    const isDevMock = env.PAYMENT_MODE === 'mock' && env.ENVIRONMENT === 'development';
 
     // Verify signature strictly on server
     if (!isDevMock) {
@@ -1226,6 +1253,8 @@ export async function handleVerifyFoodPayment(request, env, context) {
       const provider = new PaymentProvider(env);
       const isValid = await provider.verifySignature(providerOrderId, providerPaymentId, providerSignature);
       if (!isValid) {
+        // Only ever touch the caller's OWN still-unpaid orders for this gateway order
+        await cancelFailedPaymentForStudent(env.DB, studentId, providerOrderId);
         return errorResponse('BAD_REQUEST', 'Server-side payment signature verification failed.', 400);
       }
     }
@@ -1240,24 +1269,16 @@ export async function handleVerifyFoodPayment(request, env, context) {
       `).bind(checkoutId, checkoutId, studentId).first();
 
       if (checkout) {
-        await env.DB.prepare(`
-          UPDATE food_checkouts 
-          SET payment_status = 'paid', razorpay_payment_id = ?, updated_at = ?
-          WHERE id = ?
-        `).bind(paymentId, now, checkout.id).run();
+        // Bind the verified gateway order to THIS checkout (prevents replaying another order's payment proof)
+        if (!checkout.razorpay_order_id || checkout.razorpay_order_id !== providerOrderId) {
+          return errorResponse('BAD_REQUEST', 'Payment does not belong to this checkout.', 400);
+        }
 
-        await env.DB.prepare(`
-          UPDATE food_orders 
-          SET payment_status = 'paid', order_status = 'confirmed', razorpay_payment_id = ?, updated_at = ?
-          WHERE checkout_id = ?
-        `).bind(paymentId, now, checkout.id).run();
+        const settled = await settleFoodPayment(env.DB, { checkoutId: checkout.id }, paymentId, 'payment_verified');
+        const childOrders = { results: settled.orders };
 
-        const childOrders = await env.DB.prepare(`
-          SELECT * FROM food_orders WHERE checkout_id = ?
-        `).bind(checkout.id).all();
-
-        for (const ord of childOrders.results || []) {
-          await recordFoodOrderStatusHistory(env.DB, ord.id, 'payment_pending', 'confirmed', 'system', 'payment_verified', 'Online UPI Payment Confirmed');
+        if (settled.refundRequired || (settled.orders.length > 0 && settled.orders.every((o) => o.order_status === 'cancelled'))) {
+          return errorResponse('CONFLICT', 'Your payment was received after the order expired and some items are now unavailable. The order was not confirmed — a refund will be issued. Please contact support with your checkout number: ' + checkout.checkout_number, 409);
         }
 
         sendUnifiedNotification(env, {
@@ -1303,14 +1324,21 @@ export async function handleVerifyFoodPayment(request, env, context) {
       });
     }
 
-    // Update child order
-    await env.DB.prepare(`
-      UPDATE food_orders 
-      SET payment_status = 'paid', order_status = 'confirmed', razorpay_payment_id = ?, updated_at = ?
-      WHERE id = ?
-    `).bind(paymentId, now, order.id).run();
+    // Bind the verified gateway order to THIS order
+    if (!order.razorpay_order_id || order.razorpay_order_id !== providerOrderId) {
+      return errorResponse('BAD_REQUEST', 'Payment does not belong to this order.', 400);
+    }
 
-    await recordFoodOrderStatusHistory(env.DB, order.id, order.order_status, 'confirmed', 'system', 'payment_verified', 'Online UPI Payment Confirmed');
+    // Settle the whole checkout if the order belongs to one, else just this order
+    const settledSingle = await settleFoodPayment(
+      env.DB,
+      order.checkout_id ? { checkoutId: order.checkout_id } : { orderId: order.id },
+      paymentId,
+      'payment_verified'
+    );
+    if (settledSingle.refundRequired) {
+      return errorResponse('CONFLICT', 'Your payment was received after the order expired and some items are now unavailable. The order was not confirmed — a refund will be issued. Order: ' + order.order_number, 409);
+    }
 
     // Issue unified collection ticket for Food Canteen (idempotent)
     try {
@@ -1323,21 +1351,6 @@ export async function handleVerifyFoodPayment(request, env, context) {
       });
     } catch (tktErr) {
       console.warn('Food ticket issuance error (non-fatal):', tktErr?.message);
-    }
-
-    // If order is part of parent checkout, update parent checkout and siblings
-    if (order.checkout_id) {
-      await env.DB.prepare(`
-        UPDATE food_checkouts 
-        SET payment_status = 'paid', razorpay_payment_id = ?, updated_at = ?
-        WHERE id = ?
-      `).bind(paymentId, now, order.checkout_id).run();
-
-      await env.DB.prepare(`
-        UPDATE food_orders 
-        SET payment_status = 'paid', order_status = 'confirmed', razorpay_payment_id = ?, updated_at = ?
-        WHERE checkout_id = ?
-      `).bind(paymentId, now, order.checkout_id).run();
     }
 
     sendUnifiedNotification(env, {
@@ -1693,8 +1706,8 @@ export async function handleVerifyFoodPickup(request, env, context, id) {
       order.order_status,
       'collected',
       'vendor_staff',
-      vendorId,
-      `Counter verification via ${cleanCred.length === 4 ? 'OTP' : 'QR_SECRET'}`
+      context?.vendorId || 'vendor_staff',
+      `Counter verification via ${cleanCred.length === 6 ? 'OTP' : 'QR_SECRET'}`
     );
 
     return successResponse({
@@ -1763,7 +1776,7 @@ export async function handleVendorGetDashboard(request, env, context) {
 
       if (status === 'confirmed' || status === 'payment_pending') pendingCount++;
       else if (status === 'preparing') preparingCount++;
-      else if (status === 'ready') readyCount++;
+      else if (status === 'ready' || status === 'ready_for_pickup') readyCount++;
       else if (status === 'collected') completedCount++;
 
       if (status === 'collected' || pStatus === 'paid') {
@@ -1924,6 +1937,20 @@ export async function handleVendorUpdateOrderStatus(request, env, context, order
     }
     if (currStatus === 'cancelled') {
       return errorResponse('CONFLICT', 'Order is cancelled and cannot transition to other stages.', 409);
+    }
+
+    // Unpaid online orders must never be prepared/served
+    if (currStatus === 'payment_pending' && targetStatus !== 'cancelled') {
+      return errorResponse('CONFLICT', 'This order is still awaiting online payment and cannot be processed yet.', 409);
+    }
+    // Forward-only kitchen flow (same-status re-submits are treated as no-ops)
+    const FLOW = ['confirmed', 'preparing', 'ready_for_pickup', 'collected'];
+    if (targetStatus !== 'cancelled' && targetStatus !== currStatus) {
+      const from = FLOW.indexOf(currStatus);
+      const to = FLOW.indexOf(targetStatus);
+      if (from === -1 || to === -1 || to < from) {
+        return errorResponse('CONFLICT', `Invalid status change: ${currStatus} -> ${targetStatus}.`, 409);
+      }
     }
 
     const now = Date.now();
@@ -2545,10 +2572,13 @@ export async function ensureVendorPlatformTables(db) {
     `).run();
     await db.prepare(`CREATE INDEX IF NOT EXISTS idx_food_ing_vendor ON food_ingredients(vendor_id)`).run();
 
-    // Seed default staff if empty
+    // Demo staff / demo mess schedules are for dev & staging only — never seed fake data into production
+    const isProductionRuntime = typeof process !== 'undefined' && process.env &&
+      (process.env.ENVIRONMENT === 'production' ||
+        (process.env.VERCEL === '1' && process.env.ENVIRONMENT !== 'development' && process.env.BLINTZY_ENV !== 'staging'));
     const staffCount = await db.prepare("SELECT COUNT(*) as count FROM food_vendor_staff").first();
     const now = Date.now();
-    if (!staffCount || staffCount.count === 0) {
+    if (!isProductionRuntime && (!staffCount || staffCount.count === 0)) {
       const defaultStaff = [
         { id: 'staff_cs_01', vendor_id: 'vendor_canteen_stall', name: 'Ramesh Kumar', email: 'ramesh.canteen@campus.blintzy.com', role: 'owner', phone: '+91 98765 43210' },
         { id: 'staff_cs_02', vendor_id: 'vendor_canteen_stall', name: 'Suresh Rao', email: 'suresh.kitchen@campus.blintzy.com', role: 'kitchen_staff', phone: '+91 98765 43212' },
@@ -2568,7 +2598,7 @@ export async function ensureVendorPlatformTables(db) {
 
     // Seed default mess schedules for Today and Tomorrow if empty
     const schedCount = await db.prepare("SELECT COUNT(*) as count FROM food_mess_schedules").first();
-    if (!schedCount || schedCount.count === 0) {
+    if (!isProductionRuntime && (!schedCount || schedCount.count === 0)) {
       const todayStr = new Date().toISOString().split('T')[0];
       const tomorrow = new Date(Date.now() + 86400000);
       const tomorrowStr = tomorrow.toISOString().split('T')[0];

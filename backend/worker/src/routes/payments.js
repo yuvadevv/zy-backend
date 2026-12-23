@@ -1,3 +1,4 @@
+import { settleFoodPayment } from '../services/foodPaymentService.js';
 import { errorResponse, successResponse } from '../utils/response.js';
 import { createPayment, getPaymentByOrderId, verifyDevelopmentPayment, markPaymentPaid } from '../services/paymentService.js';
 import { PaymentProvider } from '../services/paymentProvider.js';
@@ -41,7 +42,7 @@ export async function handleCreatePayment(request, env, context) {
     const provider = new PaymentProvider(env);
     const config = await provider.getGatewaySettings();
 
-    const isDevMock = env.PAYMENT_MODE === 'mock' && env.ENVIRONMENT !== 'production';
+    const isDevMock = env.PAYMENT_MODE === 'mock' && env.ENVIRONMENT === 'development';
 
     if (!config.enabled && !isDevMock) {
       return errorResponse('FORBIDDEN', 'Payment gateway is currently disabled', 403);
@@ -132,7 +133,7 @@ export async function handleVerifyPayment(request, env, context) {
     }
 
     // Signature Verification
-    const isDevMock = env.PAYMENT_MODE === 'mock' && env.ENVIRONMENT !== 'production';
+    const isDevMock = env.PAYMENT_MODE === 'mock' && env.ENVIRONMENT === 'development';
     if (!isDevMock) {
       if (!providerSignature) {
         return errorResponse('BAD_REQUEST', 'Missing signature', 400);
@@ -533,26 +534,13 @@ export async function handlePaymentWebhook(request, env) {
 
         if (foodCheckout && foodCheckout.payment_status !== 'paid') {
           const now = Date.now();
-          await env.DB.prepare(`
-            UPDATE food_checkouts SET payment_status = 'paid', razorpay_payment_id = ?, updated_at = ? WHERE id = ?
-          `).bind(paymentEntity.id, now, foodCheckout.id).run();
-
-          await env.DB.prepare(`
-            UPDATE food_orders 
-            SET payment_status = 'paid', order_status = 'confirmed', razorpay_payment_id = ?, updated_at = ?
-            WHERE checkout_id = ?
-          `).bind(paymentEntity.id, now, foodCheckout.id).run();
-
-          const linkedFoodOrders = await env.DB.prepare(`SELECT id, order_status FROM food_orders WHERE checkout_id = ?`).bind(foodCheckout.id).all();
-          for (const ford of linkedFoodOrders.results || []) {
-            const fshId = `fsh_${crypto.randomUUID().replace(/-/g, '')}`;
-            await env.DB.prepare(`
-              INSERT INTO food_order_status_history (id, order_id, from_status, to_status, actor_type, actor_id, reason, created_at)
-              VALUES (?, ?, ?, 'confirmed', 'webhook', 'razorpay', 'Payment captured via Razorpay webhook', ?)
-            `).bind(fshId, ford.id, ford.order_status, now).run();
+          // Shared settlement: re-reserves stock for expired orders, flags refund if impossible
+          const settled = await settleFoodPayment(env.DB, { checkoutId: foodCheckout.id }, paymentEntity.id, 'razorpay_webhook');
+          if (settled.refundRequired) {
+            console.error(`[FOOD_REFUND_REQUIRED] checkout=${foodCheckout.id} payment=${paymentEntity.id}`);
           }
 
-          if (foodCheckout.student_id) {
+          if (foodCheckout.student_id && !(settled && settled.refundRequired)) {
             sendUnifiedNotification(env, {
               studentId: foodCheckout.student_id,
               title: 'Payment Successful 🎉',
@@ -576,27 +564,15 @@ export async function handlePaymentWebhook(request, env) {
         `).bind(orderId).first();
 
         if (foodOrder && foodOrder.payment_status !== 'paid') {
-          const now = Date.now();
-          await env.DB.prepare(`
-            UPDATE food_orders 
-            SET payment_status = 'paid',
-                order_status = 'confirmed',
-                razorpay_payment_id = ?,
-                updated_at = ?
-            WHERE id = ?
-          `).bind(paymentEntity.id, now, foodOrder.id).run();
-
-          if (foodOrder.checkout_id) {
-            await env.DB.prepare(`
-              UPDATE food_checkouts SET payment_status = 'paid', razorpay_payment_id = ?, updated_at = ? WHERE id = ?
-            `).bind(paymentEntity.id, now, foodOrder.checkout_id).run();
+          const settledOne = await settleFoodPayment(
+            env.DB,
+            foodOrder.checkout_id ? { checkoutId: foodOrder.checkout_id } : { orderId: foodOrder.id },
+            paymentEntity.id,
+            'razorpay_webhook'
+          );
+          if (settledOne.refundRequired) {
+            console.error(`[FOOD_REFUND_REQUIRED] order=${foodOrder.id} payment=${paymentEntity.id}`);
           }
-
-          const fshId = `fsh_${crypto.randomUUID().replace(/-/g, '')}`;
-          await env.DB.prepare(`
-            INSERT INTO food_order_status_history (id, order_id, from_status, to_status, actor_type, actor_id, reason, created_at)
-            VALUES (?, ?, ?, 'confirmed', 'webhook', 'razorpay', 'Payment captured via Razorpay webhook', ?)
-          `).bind(fshId, foodOrder.id, foodOrder.order_status, now).run();
         }
       } else if (eventType === 'payment.failed') {
         const paymentEntity = event.payload.payment.entity;

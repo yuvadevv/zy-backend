@@ -63,14 +63,20 @@ import {
   handleVendorConfirmMessCash
 } from './mess.js';
 import { verifyAdminAuth } from '../middleware/adminAuth.js';
+import { ensureMessAndUpiTables } from '../services/foodSchemaService.js';
 import { errorResponse } from '../utils/response.js';
 
 export const foodRouter = new Router();
 
+// Self-healing schema guard (mess bookings / food UPI tables) — no-op after the first successful run per instance
+foodRouter.use(async (request, env) => {
+  await ensureMessAndUpiTables(env.DB);
+});
+
 // Student auth middleware for protected order actions
 async function requireStudentAuth(request, env, context) {
   const authHeader = request.headers.get('Authorization');
-  if (authHeader && env.ENVIRONMENT !== 'production') {
+  if (authHeader && env.ENVIRONMENT === 'development') {
     if (authHeader === 'Bearer dev_test' || authHeader.startsWith('Bearer test_student_') || authHeader === 'Bearer cba45b3c-f723-4284-b86b-81b395908c12') {
       const sId = authHeader.replace('Bearer ', '');
       context.user = { id: sId, email: `${sId}@campus.edu` };
@@ -92,7 +98,7 @@ async function requireFoodVendorAuth(request, env, context) {
     new URL(request.url).searchParams.get('vendorId');
 
   // Dev bypass for automated testing & local verification
-  if (authHeader && env.ENVIRONMENT !== 'production') {
+  if (authHeader && env.ENVIRONMENT === 'development') {
     if (authHeader === 'Bearer dev_vendor_stall') {
       context.vendor = { id: 'vendor_canteen_stall', name: 'Campus Canteen Stall', type: 'canteen' };
       context.vendorId = 'vendor_canteen_stall';
@@ -128,7 +134,7 @@ async function requireFoodVendorAuth(request, env, context) {
   }
 
   // Fallback to X-Vendor-ID in dev if still not set
-  if (!context.vendorId && env.ENVIRONMENT !== 'production' && requestedVendorId) {
+  if (!context.vendorId && env.ENVIRONMENT === 'development' && requestedVendorId) {
     context.vendorId = requestedVendorId;
     context.vendor = {
       id: requestedVendorId,
@@ -163,6 +169,83 @@ foodRouter.put('/mess/weekly-menu/:id', requireFoodVendorAuth, (req, env, ctx) =
 foodRouter.get('/vendor/me', requireFoodVendorAuth, handleVendorGetMe);
 foodRouter.get('/vendor/dashboard', requireFoodVendorAuth, handleVendorGetDashboard);
 foodRouter.get('/vendor/orders', requireFoodVendorAuth, handleVendorGetOrders);
+foodRouter.get('/vendor/me/permissions', requireFoodVendorAuth, async (req, env, ctx) => {
+  try {
+    const vendorId = ctx.foodVendor?.id || ctx.vendor?.id;
+    if (!vendorId) return errorResponse('UNAUTHORIZED', 'Vendor context missing', 401);
+    await env.DB.prepare(
+      'CREATE TABLE IF NOT EXISTS food_vendor_permissions (vendor_id TEXT PRIMARY KEY, permissions_json TEXT NOT NULL, updated_at INTEGER NOT NULL)'
+    ).run();
+    const row = await env.DB.prepare('SELECT permissions_json FROM food_vendor_permissions WHERE vendor_id = ?')
+      .bind(vendorId)
+      .first();
+    const defaults = {
+      orders: true,
+      menu: true,
+      stock: true,
+      users: false,
+      revenue: true,
+      food_hub: false
+    };
+    const permissions = row?.permissions_json ? { ...defaults, ...JSON.parse(row.permissions_json) } : defaults;
+    return successResponse({ vendorId, permissions });
+  } catch (err) {
+    return errorResponse('SERVER_ERROR', err.message || 'Failed to load permissions', 500);
+  }
+});
+foodRouter.get('/vendor/revenue', requireFoodVendorAuth, async (req, env, ctx) => {
+  try {
+    const vendorId = ctx.foodVendor?.id || ctx.vendor?.id;
+    if (!vendorId) return errorResponse('UNAUTHORIZED', 'Vendor context missing', 401);
+    const now = new Date();
+    const startOfDay = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1).getTime();
+
+    const summary = await env.DB.prepare(`
+      SELECT
+        COUNT(*) as totalOrders,
+        COALESCE(SUM(CASE WHEN payment_status = 'paid' THEN grand_total ELSE 0 END), 0) as totalRevenue,
+        SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END) as todayOrders,
+        COALESCE(SUM(CASE WHEN created_at >= ? AND payment_status = 'paid' THEN grand_total ELSE 0 END), 0) as todayRevenue,
+        SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END) as monthOrders,
+        COALESCE(SUM(CASE WHEN created_at >= ? AND payment_status = 'paid' THEN grand_total ELSE 0 END), 0) as monthRevenue
+      FROM food_orders
+      WHERE vendor_id = ?
+    `).bind(startOfDay, startOfDay, startOfMonth, startOfMonth, vendorId).first();
+
+    const { results: daily } = await env.DB.prepare(`
+      SELECT
+        strftime('%Y-%m-%d', created_at / 1000, 'unixepoch') as day,
+        COUNT(*) as orders,
+        COALESCE(SUM(CASE WHEN payment_status = 'paid' THEN grand_total ELSE 0 END), 0) as revenue
+      FROM food_orders
+      WHERE vendor_id = ?
+      GROUP BY day
+      ORDER BY day DESC
+      LIMIT 30
+    `).bind(vendorId).all();
+
+    const { results: monthly } = await env.DB.prepare(`
+      SELECT
+        strftime('%Y-%m', created_at / 1000, 'unixepoch') as month,
+        COUNT(*) as orders,
+        COALESCE(SUM(CASE WHEN payment_status = 'paid' THEN grand_total ELSE 0 END), 0) as revenue
+      FROM food_orders
+      WHERE vendor_id = ?
+      GROUP BY month
+      ORDER BY month DESC
+      LIMIT 12
+    `).bind(vendorId).all();
+
+    return successResponse({
+      summary: summary || { totalOrders: 0, totalRevenue: 0, todayOrders: 0, todayRevenue: 0, monthOrders: 0, monthRevenue: 0 },
+      daily: daily || [],
+      monthly: monthly || []
+    });
+  } catch (err) {
+    return errorResponse('SERVER_ERROR', err.message || 'Failed to load revenue', 500);
+  }
+});
 foodRouter.patch('/vendor/orders/:id/status', requireFoodVendorAuth, (req, env, ctx) => handleVendorUpdateOrderStatus(req, env, ctx, req.params.id));
 foodRouter.get('/vendor/menu', requireFoodVendorAuth, handleVendorGetMenu);
 foodRouter.post('/vendor/menu', requireFoodVendorAuth, handleVendorCreateMenuItem);

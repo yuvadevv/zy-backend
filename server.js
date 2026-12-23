@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { resolveAllowedOrigin } from './backend/worker/src/config/cors.js';
 import { resolveRuntimeEnv, getEnvFileName, validateStagingEnv, validateStagingManifest } from './backend/worker/src/config/envGuard.js';
 
 // Load .env.staging (for staging) or .env (for dev/prod) automatically
@@ -77,7 +78,8 @@ const env = {
   RAZORPAY_KEY_SECRET: process.env.RAZORPAY_KEY_SECRET,
   RAZORPAY_WEBHOOK_SECRET: process.env.RAZORPAY_WEBHOOK_SECRET,
   PAYMENT_MODE: process.env.PAYMENT_MODE || 'razorpay',
-  ENVIRONMENT: process.env.ENVIRONMENT || 'development',
+  // Fail-closed: on Vercel default to production so dev auth/mock-payment bypasses can never be active by accident
+  ENVIRONMENT: process.env.ENVIRONMENT || (process.env.VERCEL === '1' ? 'production' : 'development'),
   FIREBASE_PROJECT_ID: process.env.FIREBASE_PROJECT_ID,
   FIREBASE_CLIENT_EMAIL: process.env.FIREBASE_CLIENT_EMAIL,
   FIREBASE_PRIVATE_KEY: process.env.FIREBASE_PRIVATE_KEY,
@@ -85,8 +87,11 @@ const env = {
 };
 
 const server = http.createServer(async (req, res) => {
-  const origin = req.headers.origin || '*';
-  res.setHeader('Access-Control-Allow-Origin', origin);
+  const allowedOrigin = resolveAllowedOrigin(req.headers.origin, process.env);
+  if (allowedOrigin) {
+    res.setHeader('Access-Control-Allow-Origin', allowedOrigin);
+    res.setHeader('Vary', 'Origin');
+  }
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With, Cookie');
   res.setHeader('Access-Control-Allow-Credentials', 'true');
@@ -151,7 +156,7 @@ const server = http.createServer(async (req, res) => {
     console.error('Server error:', err);
     res.statusCode = 500;
     res.setHeader('Content-Type', 'application/json');
-    res.end(JSON.stringify({ error: err.message || 'Internal Server Error' }));
+    res.end(JSON.stringify({ error: env.ENVIRONMENT === 'development' ? (err.message || 'Internal Server Error') : 'Internal Server Error' }));
   }
 });
 

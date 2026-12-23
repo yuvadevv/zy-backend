@@ -1,5 +1,6 @@
 import { successResponse, errorResponse } from '../../utils/response.js';
 import { ensureFoodTables, invalidateFoodProductsCache } from '../food.js';
+import { sendUnifiedNotification } from '../../services/notificationService.js';
 
 // Helper: Log Admin Food Audit Action
 export async function logAdminFoodAudit(db, admin, action, targetType, targetId, details = {}, reason = '') {
@@ -35,12 +36,17 @@ export async function handleAdminGetFoodOverview(request, env, context) {
     startOfDay.setHours(0, 0, 0, 0);
     const startOfDayTs = startOfDay.getTime();
 
+    const startOfMonth = new Date(now);
+    startOfMonth.setDate(1);
+    startOfMonth.setHours(0, 0, 0, 0);
+    const startOfMonthTs = startOfMonth.getTime();
+
     // Today's order metrics
     const todayStats = await env.DB.prepare(`
       SELECT 
         COUNT(*) as totalOrders,
         SUM(CASE WHEN order_status = 'collected' THEN 1 ELSE 0 END) as completedOrders,
-        SUM(CASE WHEN order_status IN ('confirmed', 'preparing', 'ready') THEN 1 ELSE 0 END) as pendingOrders,
+        SUM(CASE WHEN order_status IN ('confirmed', 'preparing', 'ready', 'ready_for_pickup') THEN 1 ELSE 0 END) as pendingOrders,
         SUM(CASE WHEN order_status = 'cancelled' THEN 1 ELSE 0 END) as cancelledOrders,
         COALESCE(SUM(CASE WHEN order_status != 'cancelled' THEN grand_total ELSE 0 END), 0) as grossOrderValue,
         COALESCE(SUM(CASE WHEN payment_method = 'ONLINE_UPI' AND payment_status = 'paid' THEN grand_total ELSE 0 END), 0) as verifiedOnlinePayments,
@@ -49,6 +55,16 @@ export async function handleAdminGetFoodOverview(request, env, context) {
       FROM food_orders
       WHERE created_at >= ?
     `).bind(startOfDayTs).first();
+
+    // This month's order metrics
+    const monthStats = await env.DB.prepare(`
+      SELECT 
+        COUNT(*) as totalOrders,
+        COALESCE(SUM(CASE WHEN order_status != 'cancelled' THEN grand_total ELSE 0 END), 0) as grossOrderValue,
+        SUM(CASE WHEN order_status = 'collected' THEN 1 ELSE 0 END) as completedOrders
+      FROM food_orders
+      WHERE created_at >= ?
+    `).bind(startOfMonthTs).first();
 
     // Active food vendors
     const vendorsResult = await env.DB.prepare(`
@@ -99,7 +115,10 @@ export async function handleAdminGetFoodOverview(request, env, context) {
         cashPendingToday: todayStats?.cashPending || 0,
         activeVendorsCount,
         totalVendorsCount: vendors.length,
-        lowStockItemsCount: lowStockTotalCount?.count || 0
+        lowStockItemsCount: lowStockTotalCount?.count || 0,
+        totalOrdersThisMonth: monthStats?.totalOrders || 0,
+        grossOrderValueThisMonth: monthStats?.grossOrderValue || 0,
+        completedOrdersThisMonth: monthStats?.completedOrders || 0
       },
       vendors,
       lowStockPreview: lowStockItems,
@@ -124,7 +143,7 @@ export async function handleAdminGetFoodVendors(request, env, context) {
         SELECT 
           COUNT(*) as totalOrders,
           SUM(CASE WHEN order_status = 'collected' THEN 1 ELSE 0 END) as completedOrders,
-          SUM(CASE WHEN order_status IN ('confirmed', 'preparing', 'ready') THEN 1 ELSE 0 END) as activeOrders,
+          SUM(CASE WHEN order_status IN ('confirmed', 'preparing', 'ready', 'ready_for_pickup') THEN 1 ELSE 0 END) as activeOrders,
           SUM(CASE WHEN order_status = 'cancelled' THEN 1 ELSE 0 END) as cancelledOrders,
           COALESCE(SUM(CASE WHEN payment_status = 'paid' THEN grand_total ELSE 0 END), 0) as totalRevenue
         FROM food_orders
@@ -216,6 +235,7 @@ export async function handleAdminPatchFoodVendorStatus(request, env, context, ve
     const updateResult = await env.DB.prepare(`
       UPDATE food_vendors SET status = ?, updated_at = ? WHERE id = ?
     `).bind(status, now, vendorId).run();
+    invalidateFoodProductsCache();
 
     if (updateResult.meta.changes === 0) {
       return errorResponse('NOT_FOUND', 'Vendor not found', 404);
@@ -267,8 +287,13 @@ export async function handleAdminGetFoodOrders(request, env, context) {
     }
 
     if (status && status !== 'all') {
-      conditions.push('order_status = ?');
-      params.push(status);
+      if (status === 'ready' || status === 'ready_for_pickup') {
+        // Stored value is 'ready_for_pickup' (legacy rows may say 'ready'); the UI filter says 'ready'
+        conditions.push("order_status IN ('ready', 'ready_for_pickup')");
+      } else {
+        conditions.push('order_status = ?');
+        params.push(status);
+      }
     }
 
     if (paymentMethod && paymentMethod !== 'all') {
@@ -331,23 +356,40 @@ export async function handleAdminGetFoodOrders(request, env, context) {
     `;
     const rows = await env.DB.prepare(dataSql).bind(...params, limit, offset).all();
 
-    // Attach order items summary
-    const orders = await Promise.all((rows.results || []).map(async (o) => {
-      const items = await env.DB.prepare(`
-        SELECT product_name, quantity, unit_price, item_total, cooking_notes
+    // Attach order items summary (single query instead of one per order)
+    const pageRows = rows.results || [];
+    const itemsByOrder = new Map();
+    if (pageRows.length > 0) {
+      const ph = pageRows.map(() => '?').join(',');
+      const allItems = await env.DB.prepare(`
+        SELECT order_id, product_name, quantity, unit_price, item_total, cooking_notes
         FROM food_order_items
-        WHERE order_id = ?
-      `).bind(o.id).all();
-
-      return {
-        ...o,
-        student_phone: o.student_phone ? o.student_phone.replace(/(\d{2})\d{4}(\d{4})/, '$1****$2') : '',
-        items: items.results || []
-      };
+        WHERE order_id IN (${ph})
+      `).bind(...pageRows.map((o) => o.id)).all();
+      for (const it of allItems.results || []) {
+        if (!itemsByOrder.has(it.order_id)) itemsByOrder.set(it.order_id, []);
+        itemsByOrder.get(it.order_id).push(it);
+      }
+    }
+    const orders = pageRows.map((o) => ({
+      ...o,
+      student_phone: o.student_phone ? o.student_phone.replace(/(\d{2})\d{4}(\d{4})/, '$1****$2') : '',
+      items: itemsByOrder.get(o.id) || []
     }));
+
+    // Orders whose vendor_id no longer exists in food_vendors (legacy/deleted vendors) would be
+    // invisible under every vendor filter — surface them so the admin can still find them.
+    const orphanRes = await env.DB.prepare(`
+      SELECT o.vendor_id AS vendor_id, MAX(o.vendor_name) AS vendor_name, COUNT(*) AS order_count
+      FROM food_orders o
+      LEFT JOIN food_vendors v ON v.id = o.vendor_id
+      WHERE v.id IS NULL
+      GROUP BY o.vendor_id
+    `).all();
 
     return successResponse({
       orders,
+      orphanVendors: orphanRes.results || [],
       pagination: {
         total,
         page,
@@ -377,6 +419,7 @@ export async function handleAdminGetFoodOrderById(request, env, context, orderId
     return successResponse({
       order: {
         ...order,
+        student_phone: order.student_phone ? order.student_phone.replace(/(\d{2})\d{4}(\d{4})/, '$1****$2') : '',
         items: items.results || []
       }
     });
@@ -435,6 +478,13 @@ export async function handleAdminCancelFoodOrder(request, env, context, orderId)
       );
     }
 
+    statements.push(
+      env.DB.prepare(`
+        INSERT INTO food_order_status_history (id, order_id, from_status, to_status, actor_type, actor_id, reason, created_at)
+        VALUES (?, ?, ?, 'cancelled', 'admin', ?, ?, ?)
+      `).bind(`fsh_${crypto.randomUUID().replace(/-/g, '')}`, orderId, order.order_status, context.admin?.id || 'admin', reason || 'Admin cancellation', now)
+    );
+
     await env.DB.batch(statements);
     invalidateFoodProductsCache();
 
@@ -466,10 +516,32 @@ export async function handleAdminPatchFoodOrderStatus(request, env, context, ord
   try {
     await ensureFoodTables(env.DB);
     const body = await request.json();
-    const { orderStatus, paymentStatus, reason } = body;
+    const { paymentStatus, reason } = body;
+    // The admin UI sends 'ready'; the canonical stored value is 'ready_for_pickup'
+    const orderStatus = body.orderStatus === 'ready' ? 'ready_for_pickup' : body.orderStatus;
 
     const order = await env.DB.prepare(`SELECT * FROM food_orders WHERE id = ?`).bind(orderId).first();
     if (!order) return errorResponse('NOT_FOUND', 'Order not found', 404);
+
+    const ORDER_STATUSES = ['payment_pending', 'confirmed', 'preparing', 'ready_for_pickup', 'collected'];
+    const PAYMENT_STATUSES = ['pending', 'paid', 'failed', 'refunded'];
+    if (orderStatus !== undefined && orderStatus !== null && orderStatus !== order.order_status) {
+      if (orderStatus === 'cancelled') {
+        return errorResponse('BAD_REQUEST', 'Use the Cancel Order action to cancel (it restores stock).', 400);
+      }
+      if (!ORDER_STATUSES.includes(orderStatus)) {
+        return errorResponse('BAD_REQUEST', `Invalid orderStatus. Allowed: ${ORDER_STATUSES.join(', ')}`, 400);
+      }
+      if (order.order_status === 'cancelled') {
+        return errorResponse('CONFLICT', 'A cancelled order cannot be reopened (stock was already restored). Ask the student to place a new order.', 409);
+      }
+    }
+    if (paymentStatus !== undefined && paymentStatus !== null && !PAYMENT_STATUSES.includes(paymentStatus)) {
+      return errorResponse('BAD_REQUEST', `Invalid paymentStatus. Allowed: ${PAYMENT_STATUSES.join(', ')}`, 400);
+    }
+    if (!reason || !String(reason).trim()) {
+      return errorResponse('BAD_REQUEST', 'A reason is required for manual overrides.', 400);
+    }
 
     const now = Date.now();
     const newOrderStatus = orderStatus || order.order_status;
@@ -481,6 +553,13 @@ export async function handleAdminPatchFoodOrderStatus(request, env, context, ord
       SET order_status = ?, payment_status = ?, collected_at = ?, updated_at = ?
       WHERE id = ?
     `).bind(newOrderStatus, newPaymentStatus, collectedAt, now, orderId).run();
+
+    if (newOrderStatus !== order.order_status) {
+      await env.DB.prepare(`
+        INSERT INTO food_order_status_history (id, order_id, from_status, to_status, actor_type, actor_id, reason, created_at)
+        VALUES (?, ?, ?, ?, 'admin', ?, ?, ?)
+      `).bind(`fsh_${crypto.randomUUID().replace(/-/g, '')}`, orderId, order.order_status, newOrderStatus, context.admin?.id || 'admin', String(reason).trim(), now).run();
+    }
 
     await logAdminFoodAudit(
       env.DB,
@@ -520,6 +599,8 @@ export async function handleAdminGetFoodReconciliation(request, env, context) {
         COALESCE(SUM(CASE WHEN payment_method = 'CASH_AT_COUNTER' AND payment_status = 'pending' AND order_status != 'cancelled' THEN 1 ELSE 0 END), 0) as cashPendingCount,
         COALESCE(SUM(CASE WHEN payment_status = 'refunded' THEN grand_total ELSE 0 END), 0) as refundedTotal,
         COALESCE(SUM(CASE WHEN payment_status = 'refunded' THEN 1 ELSE 0 END), 0) as refundedCount,
+        COALESCE(SUM(CASE WHEN payment_status = 'paid' AND order_status = 'cancelled' THEN grand_total ELSE 0 END), 0) as refundPendingTotal,
+        COALESCE(SUM(CASE WHEN payment_status = 'paid' AND order_status = 'cancelled' THEN 1 ELSE 0 END), 0) as refundPendingCount,
         COALESCE(SUM(CASE WHEN payment_status = 'failed' THEN grand_total ELSE 0 END), 0) as failedTotal,
         COALESCE(SUM(CASE WHEN payment_status = 'failed' THEN 1 ELSE 0 END), 0) as failedCount
       FROM food_orders
@@ -585,6 +666,8 @@ export async function handleAdminGetFoodReconciliation(request, env, context) {
         cashPendingCount: totals?.cashPendingCount || 0,
         refundedTotal: totals?.refundedTotal || 0,
         refundedCount: totals?.refundedCount || 0,
+        refundPendingTotal: totals?.refundPendingTotal || 0,
+        refundPendingCount: totals?.refundPendingCount || 0,
         failedTotal: totals?.failedTotal || 0,
         failedCount: totals?.failedCount || 0,
         actualVerifiedRevenue: (totals?.onlinePaidTotal || 0) + (totals?.cashCollectedTotal || 0)
@@ -609,6 +692,29 @@ export async function handleAdminPostFoodSettlement(request, env, context) {
       return errorResponse('BAD_REQUEST', 'vendorId and a positive amount are required', 400);
     }
 
+    const payout = parseFloat(amount);
+    if (!Number.isFinite(payout) || payout <= 0) {
+      return errorResponse('BAD_REQUEST', 'amount must be a positive number', 400);
+    }
+    const vendorRow = await env.DB.prepare(`SELECT id FROM food_vendors WHERE id = ?`).bind(vendorId).first();
+    if (!vendorRow) return errorResponse('NOT_FOUND', 'Vendor not found', 404);
+
+    if (referenceId) {
+      const dup = await env.DB.prepare(`SELECT id FROM food_settlements WHERE reference_id = ? AND vendor_id = ?`).bind(referenceId, vendorId).first();
+      if (dup) return errorResponse('CONFLICT', 'A settlement with this reference ID already exists for this vendor', 409);
+    }
+
+    // Never pay out more than the online UPI money the platform actually holds for this vendor
+    const owed = await env.DB.prepare(`
+      SELECT COALESCE(SUM(CASE WHEN payment_method = 'ONLINE_UPI' AND payment_status = 'paid' AND order_status != 'cancelled' THEN grand_total ELSE 0 END), 0) AS online
+      FROM food_orders WHERE vendor_id = ?
+    `).bind(vendorId).first();
+    const paidOut = await env.DB.prepare(`SELECT COALESCE(SUM(amount), 0) AS total FROM food_settlements WHERE vendor_id = ?`).bind(vendorId).first();
+    const netPayable = Math.max(0, (owed?.online || 0) - (paidOut?.total || 0));
+    if (payout > netPayable + 0.001) {
+      return errorResponse('BAD_REQUEST', `Payout ₹${payout} exceeds the net payable ₹${netPayable} for this vendor`, 400);
+    }
+
     const id = `stl_${crypto.randomUUID().replace(/-/g, '')}`;
     const now = Date.now();
 
@@ -619,7 +725,7 @@ export async function handleAdminPostFoodSettlement(request, env, context) {
     `).bind(
       id,
       vendorId,
-      parseFloat(amount),
+      payout,
       parseInt(orderCount || '0', 10),
       referenceId || `TXN-${Date.now()}`,
       notes || 'Scheduled vendor payout',
@@ -1014,6 +1120,11 @@ export async function handleAdminApproveVendor(request, env, context, vendorId) 
       WHERE id = ?
     `).bind(adminId, now, now, vendorId).run();
 
+    // Provision vendor login row so vendor can authenticate
+    await env.DB.prepare(
+      "INSERT OR IGNORE INTO vendors (id, name, email, created_at) VALUES (?, ?, ?, ?)"
+    ).bind(vendor.id, vendor.name, vendor.owner_email, now).run().catch(() => {});
+
     await logAdminFoodAudit(
       env.DB,
       context.admin,
@@ -1089,5 +1200,67 @@ export async function handleAdminRejectVendor(request, env, context, vendorId) {
   } catch (err) {
     console.error('Admin Reject Vendor Error:', err);
     return errorResponse('SERVER_ERROR', 'Failed to reject vendor', 500);
+  }
+}
+
+
+/**
+ * 17. Record a refund for a paid-but-cancelled order.
+ * PATCH /api/admin/food/orders/:id/refund   body: { referenceId, note }
+ * NOTE: this RECORDS a refund that was made in the Razorpay dashboard; it does not move money itself.
+ */
+export async function handleAdminRecordFoodRefund(request, env, context, orderId) {
+  try {
+    await ensureFoodTables(env.DB);
+    const body = await request.json().catch(() => ({}));
+    const referenceId = String(body.referenceId || '').trim();
+    const note = String(body.note || '').trim();
+    if (!referenceId) {
+      return errorResponse('BAD_REQUEST', 'The Razorpay refund ID / reference is required.', 400);
+    }
+
+    const order = await env.DB.prepare(`SELECT * FROM food_orders WHERE id = ?`).bind(orderId).first();
+    if (!order) return errorResponse('NOT_FOUND', 'Order not found', 404);
+    if (order.payment_status === 'refunded') {
+      return errorResponse('CONFLICT', 'This order is already marked as refunded', 409);
+    }
+    if (order.payment_status !== 'paid' || order.order_status !== 'cancelled') {
+      return errorResponse('CONFLICT', 'Only paid orders that were cancelled can be marked refunded', 409);
+    }
+    if (order.payment_method !== 'ONLINE_UPI') {
+      return errorResponse('CONFLICT', 'Cash orders have no online payment to refund', 409);
+    }
+
+    const now = Date.now();
+    await env.DB.batch([
+      env.DB.prepare(`UPDATE food_orders SET payment_status = 'refunded', updated_at = ? WHERE id = ? AND payment_status = 'paid'`).bind(now, orderId),
+      env.DB.prepare(`
+        INSERT INTO food_order_status_history (id, order_id, from_status, to_status, actor_type, actor_id, reason, created_at)
+        VALUES (?, ?, 'cancelled', 'cancelled', 'admin', ?, ?, ?)
+      `).bind(`fsh_${crypto.randomUUID().replace(/-/g, '')}`, orderId, context.admin?.id || 'admin',
+        `Refund recorded (ref ${referenceId})${note ? ': ' + note : ''}`, now),
+    ]);
+
+    await logAdminFoodAudit(env.DB, context.admin, 'order_refund_recorded', 'order', orderId,
+      { orderNumber: order.order_number, amount: order.grand_total, referenceId }, note || 'Refund recorded');
+
+    if (order.student_id) {
+      sendUnifiedNotification(env, {
+        studentId: order.student_id,
+        title: 'Refund Issued 💸',
+        body: `A refund of ₹${order.grand_total} for order #${order.order_number} has been issued to your original payment method.`,
+        category: 'food',
+        icon: 'Utensils',
+        actionLabel: 'View Order',
+        actionUrl: `/app/campus-food/orders/${order.checkout_id || order.id}`,
+        dedupeKey: `food_refund_${order.id}`,
+        relatedOrderId: order.id,
+      }).catch(() => {});
+    }
+
+    return successResponse({ success: true, orderId, paymentStatus: 'refunded', referenceId });
+  } catch (err) {
+    console.error('Admin Record Food Refund Error:', err);
+    return errorResponse('SERVER_ERROR', 'Failed to record refund', 500);
   }
 }

@@ -38,7 +38,7 @@ export async function verifyAuth(request, env) {
   }
 
   // Development & automated benchmark test bypass
-  if (env.ENVIRONMENT !== 'production' && (token === 'dev_test' || token.startsWith('test_student_') || token === 'cba45b3c-f723-4284-b86b-81b395908c12')) {
+  if (env.ENVIRONMENT === 'development' && (token === 'dev_test' || token.startsWith('test_student_') || token === 'cba45b3c-f723-4284-b86b-81b395908c12')) {
     return {
       context: {
         user: {
