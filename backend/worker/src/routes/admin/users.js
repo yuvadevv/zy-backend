@@ -20,18 +20,17 @@ export async function handleGetUsers(request, env, context) {
     let query = `
       SELECT s.id, s.email, s.name, s.roll_number, s.phone, s.avatar_url,
              s.college_id, s.branch_id, s.study_year_id, s.study_year_id as year_of_study,
-             s.semester_id, s.section, s.block_id, s.classroom_id,
+             s.semester_id, s.section, s.block_id,
              s.academic_profile_completed, s.account_status, s.created_at, s.updated_at as last_login_at,
              c.name as college_name, b.name as branch_name,
              ay.label as year_label, sec.name as section_name,
-             bl.name as block_name, cl.name as classroom_name
+             bl.name as block_name
       FROM students s
       LEFT JOIN colleges c ON s.college_id = c.id
       LEFT JOIN branches b ON s.branch_id = b.id
       LEFT JOIN academic_years ay ON s.study_year_id = ay.id
       LEFT JOIN sections sec ON s.section = sec.id
       LEFT JOIN blocks bl ON s.block_id = bl.id
-      LEFT JOIN classrooms cl ON s.classroom_id = cl.id
       WHERE 1=1
     `;
     const params = [];
@@ -120,8 +119,7 @@ export async function handleGetUsers(request, env, context) {
         u.branch_id &&
         u.study_year_id &&
         u.section &&
-        u.block_id &&
-        (u.classroom_id || u.classroom_name)
+        u.block_id
       )
     }));
 
@@ -187,11 +185,11 @@ export async function handleGetUserById(request, env, context, userId) {
     const query = `
       SELECT s.id, s.name, s.roll_number, s.phone, s.email, s.avatar_url, s.academic_profile_completed,
              s.college_id, s.branch_id, s.study_year_id as year, s.semester_id as semester, s.section,
-             s.block_id, s.classroom_id,
+             s.block_id,
              s.account_status, s.created_at, s.updated_at,
              c.name as college_name, b.name as branch_name,
              ay.label as year_label, sem.label as semester_label, sec.name as section_name,
-             bl.name as block_name, cl.name as classroom_name
+             bl.name as block_name
       FROM students s
       LEFT JOIN colleges c ON s.college_id = c.id
       LEFT JOIN branches b ON s.branch_id = b.id
@@ -199,7 +197,6 @@ export async function handleGetUserById(request, env, context, userId) {
       LEFT JOIN semesters sem ON s.semester_id = sem.id
       LEFT JOIN sections sec ON s.section = sec.id
       LEFT JOIN blocks bl ON s.block_id = bl.id
-      LEFT JOIN classrooms cl ON s.classroom_id = cl.id
       WHERE s.id = ?
     `;
 
@@ -213,8 +210,7 @@ export async function handleGetUserById(request, env, context, userId) {
       user.branch_id &&
       user.year &&
       user.section &&
-      user.block_id &&
-      (user.classroom_id || user.classroom_name)
+      user.block_id
     );
 
     return successResponse(user);

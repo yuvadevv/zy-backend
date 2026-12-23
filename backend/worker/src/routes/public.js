@@ -198,14 +198,13 @@ export async function handleGetAcademicOptions(request, env) {
       }
     };
 
-    const [colleges, branches, academicYears, semesters, sections, blocks, classrooms] = await Promise.all([
+    const [colleges, branches, academicYears, semesters, sections, blocks] = await Promise.all([
       fetchActive('colleges'),
       fetchActive('branches'),
       fetchActive('academic_years'),
       fetchActive('semesters'),
       fetchActive('sections'),
-      fetchActive('blocks'),
-      fetchActive('classrooms')
+      fetchActive('blocks')
     ]);
 
     const mapLabelToName = (arr) => arr.map(item => ({ ...item, name: item.name || item.label }));
@@ -216,8 +215,7 @@ export async function handleGetAcademicOptions(request, env) {
       academicYears: mapLabelToName(academicYears),
       semesters: mapLabelToName(semesters),
       sections: mapLabelToName(sections),
-      blocks: mapLabelToName(blocks),
-      classrooms: mapLabelToName(classrooms)
+      blocks: mapLabelToName(blocks)
     });
   } catch (err) {
     console.error('Error fetching academic options:', err);

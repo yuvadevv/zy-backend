@@ -1,3 +1,4 @@
+import { listSlotOptions } from '../services/foodPickupSlots.js';
 import { Router } from '../core/Router.js';
 import { submitFoodUtrPayment } from '../services/foodUpiService.js';
 import { successResponse } from '../utils/response.js';
@@ -7,6 +8,9 @@ import {
   handleGetFoodProductById,
   handleGetFoodCategories,
   handlePreviewFoodOrder,
+  handleStudentCancelFoodOrder,
+  handleRateFoodOrder,
+  handleGetFoodOrderRating,
   handleCreateFoodOrder,
   handleVerifyFoodPayment,
   handleGetFoodOrders,
@@ -26,10 +30,6 @@ import {
   handleVendorCreateStaff,
   handleVendorUpdateStaff,
   handleVendorDeleteStaff,
-  handleVendorGetMessSchedules,
-  handleVendorCreateMessSchedule,
-  handleVendorUpdateMessSchedule,
-  handleVendorCopyDayMessSchedule,
   handleVendorGetIngredients,
   handleVendorCreateIngredient,
   handleVendorUpdateIngredientStock,
@@ -48,29 +48,18 @@ import {
   handleGetFoodCheckoutById,
   handleReportFoodOrderIssue,
   handleGetFoodVendors,
-  handleGetFoodMessWeeklyMenu,
-  handleUpdateFoodMessWeeklyMenu
 } from './food.js';
 import { verifyAuth } from '../middleware/auth.js';
 import { verifyVendorAuth } from '../middleware/vendorAuth.js';
-import {
-  handleGetPublicMessSchedules,
-  handleCreateMessBooking,
-  handleVerifyMessPayment,
-  handleGetStudentMessBookings,
-  handleCancelMessBooking,
-  handleVendorGetMessBookings,
-  handleVendorConfirmMessCash
-} from './mess.js';
 import { verifyAdminAuth } from '../middleware/adminAuth.js';
-import { ensureMessAndUpiTables } from '../services/foodSchemaService.js';
+import { ensureFoodUpiTables } from '../services/foodSchemaService.js';
 import { errorResponse } from '../utils/response.js';
 
 export const foodRouter = new Router();
 
-// Self-healing schema guard (mess bookings / food UPI tables) — no-op after the first successful run per instance
+// Self-healing schema guard (food UPI tables) — no-op after the first successful run per instance
 foodRouter.use(async (request, env) => {
-  await ensureMessAndUpiTables(env.DB);
+  await ensureFoodUpiTables(env.DB);
 });
 
 // Student auth middleware for protected order actions
@@ -102,9 +91,6 @@ async function requireFoodVendorAuth(request, env, context) {
     if (authHeader === 'Bearer dev_vendor_stall') {
       context.vendor = { id: 'vendor_canteen_stall', name: 'Campus Canteen Stall', type: 'canteen' };
       context.vendorId = 'vendor_canteen_stall';
-    } else if (authHeader === 'Bearer dev_vendor_mess') {
-      context.vendor = { id: 'vendor_college_mess', name: 'College Mess Dining', type: 'mess' };
-      context.vendorId = 'vendor_college_mess';
     } else if (authHeader === 'Bearer dev_admin') {
       context.admin = { id: 'admin_dev', role: 'super_admin' };
       context.vendorId = requestedVendorId || 'vendor_canteen_stall';
@@ -115,7 +101,7 @@ async function requireFoodVendorAuth(request, env, context) {
   // Real JWT verification
   if (!context.vendorId && authHeader?.startsWith('Bearer ')) {
     const authRes = await verifyVendorAuth(request, env);
-    if (!authRes.error && authRes.context?.vendor && ['canteen', 'mess'].includes(authRes.context.vendor.vendor_type)) {
+    if (!authRes.error && authRes.context?.vendor && ['canteen'].includes(authRes.context.vendor.vendor_type)) {
       context.vendor = authRes.context.vendor;
       context.vendorId = authRes.context.vendor.id;
     } else {
@@ -138,8 +124,8 @@ async function requireFoodVendorAuth(request, env, context) {
     context.vendorId = requestedVendorId;
     context.vendor = {
       id: requestedVendorId,
-      name: requestedVendorId === 'vendor_college_mess' ? 'College Mess Dining' : 'Campus Canteen Stall',
-      type: requestedVendorId === 'vendor_college_mess' ? 'mess' : 'canteen'
+      name: 'Campus Canteen Stall',
+      type: 'canteen'
     };
   }
 
@@ -156,12 +142,10 @@ async function requireFoodVendorAuth(request, env, context) {
 // ==========================================
 // PUBLIC STUDENT FOOD CATALOGUE ENDPOINTS
 // ==========================================
-foodRouter.get('/vendors', (req, env, ctx) => cachedResponse(`food:vendors:${new URL(req.url).search}`, 15000, () => handleGetFoodVendors(req, env, ctx)));
-foodRouter.get('/products', (req, env, ctx) => cachedResponse(`food:products:${new URL(req.url).search}`, 15000, () => handleGetFoodProducts(req, env, ctx)));
+foodRouter.get('/vendors', (req, env, ctx) => cachedResponse(`food:vendors:${new URL(req.url).search}`, 3000, () => handleGetFoodVendors(req, env, ctx)));
+foodRouter.get('/products', (req, env, ctx) => cachedResponse(`food:products:${new URL(req.url).search}`, 3000, () => handleGetFoodProducts(req, env, ctx)));
 foodRouter.get('/products/:id', (req, env, ctx) => handleGetFoodProductById(req, env, ctx, req.params.id));
 foodRouter.get('/categories', (req, env, ctx) => cachedResponse('food:categories', 30000, () => handleGetFoodCategories(req, env, ctx)));
-foodRouter.get('/mess/weekly-menu', (req, env, ctx) => cachedResponse(`mess:weekly-menu:${new URL(req.url).search}`, 10000, () => handleGetFoodMessWeeklyMenu(req, env, ctx)));
-foodRouter.put('/mess/weekly-menu/:id', requireFoodVendorAuth, (req, env, ctx) => handleUpdateFoodMessWeeklyMenu(req, env, ctx, req.params.id));
 
 // ==========================================
 // VENDOR OPERATIONS ENDPOINTS (Isolated Data)
@@ -260,10 +244,6 @@ foodRouter.post('/vendor/staff', requireFoodVendorAuth, handleVendorCreateStaff)
 foodRouter.patch('/vendor/staff/:id', requireFoodVendorAuth, (req, env, ctx) => handleVendorUpdateStaff(req, env, ctx, req.params.id));
 foodRouter.delete('/vendor/staff/:id', requireFoodVendorAuth, (req, env, ctx) => handleVendorDeleteStaff(req, env, ctx, req.params.id));
 
-foodRouter.get('/vendor/mess/schedules', requireFoodVendorAuth, handleVendorGetMessSchedules);
-foodRouter.post('/vendor/mess/schedules', requireFoodVendorAuth, handleVendorCreateMessSchedule);
-foodRouter.patch('/vendor/mess/schedules/:id', requireFoodVendorAuth, (req, env, ctx) => handleVendorUpdateMessSchedule(req, env, ctx, req.params.id));
-foodRouter.post('/vendor/mess/schedules/copy-day', requireFoodVendorAuth, handleVendorCopyDayMessSchedule);
 
 foodRouter.get('/vendor/ingredients', requireFoodVendorAuth, handleVendorGetIngredients);
 foodRouter.post('/vendor/ingredients', requireFoodVendorAuth, handleVendorCreateIngredient);
@@ -289,6 +269,17 @@ foodRouter.get('/vendor/menu/export-csv', requireFoodVendorAuth, handleVendorExp
 // STUDENT & GENERAL FOOD ENDPOINTS
 // ==========================================
 // 1. Order Preview (Public & authenticated preview)
+// Pickup times a student can choose from for the counters in their cart: GET /api/food/pickup-slots?vendorIds=a,b
+foodRouter.get('/pickup-slots', async (req, env) => {
+  try {
+    const ids = (new URL(req.url).searchParams.get('vendorIds') || '').split(',').map((x) => x.trim()).filter(Boolean);
+    const data = await listSlotOptions(env.DB, { vendorIds: ids });
+    return new Response(JSON.stringify({ success: true, data }), { headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' } });
+  } catch (err) {
+    console.error('Pickup slots error:', err);
+    return new Response(JSON.stringify({ success: false, error: { code: 'SERVER_ERROR', message: 'Could not load pickup times' } }), { status: 500, headers: { 'Content-Type': 'application/json' } });
+  }
+});
 foodRouter.post('/orders/preview', handlePreviewFoodOrder);
 
 // 2. Quick pickup verification by ID
@@ -316,13 +307,8 @@ foodRouter.post('/orders/:id/upi-utr', requireStudentAuth, async (req, env, ctx)
 foodRouter.get('/orders', requireStudentAuth, handleGetFoodOrders);
 foodRouter.get('/orders/:id', requireStudentAuth, (req, env, ctx) => handleGetStudentFoodOrderById(req, env, ctx, req.params.id));
 foodRouter.get('/checkouts/:id', requireStudentAuth, (req, env, ctx) => handleGetFoodCheckoutById(req, env, ctx, req.params.id));
+foodRouter.post('/orders/:id/cancel', requireStudentAuth, (req, env, ctx) => handleStudentCancelFoodOrder(req, env, ctx, req.params.id));
+foodRouter.post('/orders/:id/rating', requireStudentAuth, (req, env, ctx) => handleRateFoodOrder(req, env, ctx, req.params.id));
+foodRouter.get('/orders/:id/rating', requireStudentAuth, (req, env, ctx) => handleGetFoodOrderRating(req, env, ctx, req.params.id));
 foodRouter.post('/orders/:id/issue', requireStudentAuth, (req, env, ctx) => handleReportFoodOrderIssue(req, env, ctx, req.params.id));
 
-// 4. College Mess Student & Vendor Booking Routes
-foodRouter.get('/mess/schedules', handleGetPublicMessSchedules);
-foodRouter.post('/mess/bookings/create', requireStudentAuth, handleCreateMessBooking);
-foodRouter.post('/mess/bookings/verify-payment', requireStudentAuth, handleVerifyMessPayment);
-foodRouter.get('/mess/bookings', requireStudentAuth, handleGetStudentMessBookings);
-foodRouter.post('/mess/bookings/:id/cancel', requireStudentAuth, (req, env, ctx) => handleCancelMessBooking(req, env, ctx, req.params.id));
-foodRouter.get('/vendor/mess/bookings', requireFoodVendorAuth, handleVendorGetMessBookings);
-foodRouter.post('/vendor/mess/bookings/:id/confirm-cash', requireFoodVendorAuth, (req, env, ctx) => handleVendorConfirmMessCash(req, env, ctx, req.params.id));

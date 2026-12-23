@@ -25,7 +25,7 @@ export async function getVendorOrders(db, vendorId, { status, search, page = 1, 
       s.phone as studentPhone,
       s.email as studentEmail,
       b.name as branchName,
-      o.delivery_room as classroom,
+      o.delivery_room as delivery_location,
       p.status as paymentStatus
     FROM orders o
     LEFT JOIN students s ON o.student_id = s.id
@@ -98,7 +98,7 @@ export async function getVendorOrderDetails(db, vendorId, publicOrderId) {
       s.phone as studentPhone,
       s.email as studentEmail,
       b.name as branchName,
-      o.delivery_room as classroom,
+      o.delivery_room as delivery_location,
       p.status as paymentStatus,
       p.provider as paymentProvider
     FROM orders o

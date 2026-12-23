@@ -1,7 +1,7 @@
 /**
  * Centralized Delivery Schedule Service (Backend)
  * 
- * Manages admin-controlled printing & classroom delivery schedules.
+ * Manages admin-controlled printing delivery schedules.
  * Ensures consistent IST (Asia/Kolkata) date and time calculations.
  */
 
@@ -13,9 +13,9 @@ export const DEFAULT_DELIVERY_SCHEDULE = {
   startTime: '09:00 AM',
   endTime: '12:00 PM',
   deliveryLabel: 'Tomorrow Morning',
-  deliveryLocation: 'Directly to Your Classroom',
-  deliveryMessage: 'Orders placed now will be delivered directly to your classroom tomorrow morning.',
-  classroomDeliveryStatus: 'active' // 'active' | 'paused'
+  deliveryLocation: 'Directly to Your Block',
+  deliveryMessage: 'Orders placed now will be delivered directly to your block tomorrow morning.',
+  deliveryStatus: 'active' // 'active' | 'paused'
 };
 
 const MONTH_NAMES = [
@@ -176,12 +176,12 @@ export function computeDeliveryDetails(rawConfig = {}, nowInput = new Date()) {
     `${dayLabel} ${slotCapitalized !== 'Custom' ? slotCapitalized : ''}`.trim();
 
   const deliveryLocation = (config.delivery_location || config.deliveryLocation || '').trim() ||
-    'Directly to Your Classroom';
+    'Directly to Your Block';
 
-  const defaultMsg = `Orders placed now will be delivered directly to your classroom ${dayLabel.toLowerCase()} ${timeSlot === 'morning' ? 'morning' : slotCapitalized.toLowerCase()}.`.trim();
+  const defaultMsg = `Orders placed now will be delivered directly to your block ${dayLabel.toLowerCase()} ${timeSlot === 'morning' ? 'morning' : slotCapitalized.toLowerCase()}.`.trim();
   const deliveryMessage = (config.delivery_message || config.deliveryMessage || '').trim() || defaultMsg;
-  const classroomDeliveryStatus = config.delivery_status || config.classroomDeliveryStatus || 'active';
-  const pauseMessage = config.pause_message || config.pauseMessage || 'Classroom delivery is temporarily paused today.';
+  const deliveryStatus = config.delivery_status || config.deliveryStatus || 'active';
+  const pauseMessage = config.pause_message || config.pauseMessage || 'Delivery is temporarily paused today.';
 
   const etaMs = computeEtaMsIST(targetYear, targetMonth, targetDay, startTime);
 
@@ -195,14 +195,14 @@ export function computeDeliveryDetails(rawConfig = {}, nowInput = new Date()) {
     timeRange,
     deliveryLabel,
     deliveryLocation,
-    deliveryMethod: 'Direct Classroom Delivery',
-    deliveryMessage: classroomDeliveryStatus === 'paused' ? pauseMessage : deliveryMessage,
-    headline: `Delivered directly to your classroom ${dayLabel.toLowerCase()}.`,
-    reassurance: classroomDeliveryStatus === 'paused' ? pauseMessage : deliveryMessage,
-    shortReassurance: "No need to visit the print shop — we'll deliver directly to your class.",
+    deliveryMethod: 'Direct Campus Delivery',
+    deliveryMessage: deliveryStatus === 'paused' ? pauseMessage : deliveryMessage,
+    headline: `Delivered directly to your block ${dayLabel.toLowerCase()}.`,
+    reassurance: deliveryStatus === 'paused' ? pauseMessage : deliveryMessage,
+    shortReassurance: "No need to visit the print shop — we'll deliver directly to your block.",
     etaMs,
     enabled: config.enabled !== false,
-    classroomDeliveryStatus
+    deliveryStatus
   };
 }
 
@@ -224,7 +224,7 @@ export function createOrderDeliverySnapshot(config = {}, nowInput = new Date(), 
     deliveryMethod: computed.deliveryMethod,
     deliveryLocation: computed.deliveryLocation,
     deliveryMessage: computed.deliveryMessage,
-    classroomDeliveryStatus: computed.classroomDeliveryStatus,
+    deliveryStatus: computed.deliveryStatus,
     etaMs: computed.etaMs,
     createdAt: Date.now()
   };

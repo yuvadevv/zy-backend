@@ -27,6 +27,19 @@ app.get('/docs', handleSwaggerHtml);
 app.get('/api/docs', handleSwaggerHtml);
 app.get('/api/docs/openapi.json', handleOpenApiJson);
 
+// Vercel Cron entry point (Vercel sends "Authorization: Bearer $CRON_SECRET"). Fails closed if CRON_SECRET is unset.
+app.get('/api/internal/cron', async (request, env) => {
+  const secret = env.CRON_SECRET;
+  if (!secret || request.headers.get('Authorization') !== `Bearer ${secret}`) {
+    return new Response(JSON.stringify({ error: 'Unauthorized' }), { status: 401, headers: { 'Content-Type': 'application/json' } });
+  }
+  const { expireStalePendingFoodOrders } = await import('./services/foodPaymentService.js');
+  const r = await expireStalePendingFoodOrders(env.DB, { limit: 200 });
+  let campaigns = { due: 0, sent: 0 };
+  try { campaigns = await (await import('./routes/pushNotifications.js')).dispatchDueCampaigns(env); } catch (e) { console.error('campaign cron failed:', e?.message); }
+  return new Response(JSON.stringify({ success: true, ...r, campaigns }), { headers: { 'Content-Type': 'application/json' } });
+});
+
 // Sub-router mount points
 app.use('/api/auth', authRouter);
 app.use('/api', publicRouter);
@@ -60,7 +73,7 @@ const ensureDefaultBanners = async (env) => {
             { id: 'default_banner_1', title: 'Hall Tickets Released', msg: 'Download & Print Today.', cta: 'Get Tickets', url: '/app/services/hall-tickets', icon: 'ticket', theme: 'purple', p: 1 },
             { id: 'default_banner_2', title: 'Semester Manuals Updated', msg: 'All branches available.', cta: 'Browse Manuals', url: '/app/services/manuals', icon: 'book', theme: 'green', p: 2 },
             { id: 'default_banner_3', title: 'Assignments Ready', msg: 'Upload in seconds.', cta: 'Upload Now', url: '/app/services/upload', icon: 'document', theme: 'blue', p: 3 },
-            { id: 'default_banner_4', title: 'Print Before 8 PM', msg: 'Get tomorrow classroom delivery.', cta: 'Print Now', url: '/app/services/upload', icon: 'clock', theme: 'orange', p: 4 }
+            { id: 'default_banner_4', title: 'Print Before 8 PM', msg: 'Get delivery tomorrow.', cta: 'Print Now', url: '/app/services/upload', icon: 'clock', theme: 'orange', p: 4 }
           ];
 
           const statements = banners.map(b => {
@@ -176,6 +189,24 @@ export default {
   async scheduled(event, env, ctx) {
     console.log('Cron trigger executed at', new Date().toISOString());
     const now = Date.now();
+
+    // Free stock held by food orders whose online payment was never completed
+    try {
+      const { expireStalePendingFoodOrders } = await import('./services/foodPaymentService.js');
+      const r = await expireStalePendingFoodOrders(env.DB, { limit: 200 });
+      if (r.expired) console.log(`Expired ${r.expired} unpaid food orders.`);
+    } catch (e) {
+      console.error('Food order expiry sweep failed:', e?.message);
+    }
+
+    // Send scheduled broadcast campaigns whose time has arrived
+    try {
+      const { dispatchDueCampaigns } = await import('./routes/pushNotifications.js');
+      const r = await dispatchDueCampaigns(env);
+      if (r.sent) console.log(`Sent ${r.sent} scheduled campaigns.`);
+    } catch (e) {
+      console.error('Scheduled campaign dispatch failed:', e?.message);
+    }
 
     try {
       const { results } = await env.DB.prepare(

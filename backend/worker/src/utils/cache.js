@@ -21,14 +21,16 @@ export async function getOrSetCache(key, ttlMs, fetcher) {
     const promise = Promise.resolve()
       .then(() => fetcher())
       .then((value) => {
-        if (value !== undefined) {
+        // Only store if this fetch is still the current one: an invalidation during the fetch removes it from inFlight,
+        // and its (older) result must not overwrite fresh data.
+        if (value !== undefined && inFlight.get(key) === promise) {
           store.set(key, { value, expiresAt: Date.now() + ttlMs });
         }
-        inFlight.delete(key);
+        if (inFlight.get(key) === promise) inFlight.delete(key);
         return value;
       })
       .catch((err) => {
-        inFlight.delete(key);
+        if (inFlight.get(key) === promise) inFlight.delete(key);
         throw err;
       });
 
@@ -43,10 +45,11 @@ export async function getOrSetCache(key, ttlMs, fetcher) {
 }
 
 export function invalidateCachePrefix(prefix) {
-  for (const k of store.keys()) {
-    if (k.startsWith(prefix)) {
-      store.delete(k);
-    }
+  for (const k of [...store.keys()]) {
+    if (k.startsWith(prefix)) store.delete(k);
+  }
+  for (const k of [...inFlight.keys()]) {
+    if (k.startsWith(prefix)) inFlight.delete(k);
   }
 }
 

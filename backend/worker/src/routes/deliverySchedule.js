@@ -77,7 +77,7 @@ export async function handleUpdateAdminDeliverySchedule(request, env, context) {
       deliveryLocation: body.deliveryLocation,
       deliveryMessage: body.deliveryMessage,
       enabled: body.enabled !== false,
-      classroomDeliveryStatus: body.classroomDeliveryStatus || 'active'
+      deliveryStatus: body.deliveryStatus || body.classroomDeliveryStatus || 'active'
     }, adminId);
 
     const computed = computeDeliveryDetails(updatedConfig);
@@ -142,10 +142,10 @@ export async function handleUpdateOrderDelivery(request, env, context) {
       endTime,
       timeRange: body.time_range || body.timeRange || (startTime && endTime ? `${startTime} – ${endTime}` : existingSnapshot.timeRange || ''),
       deliveryLabel: body.delivery_label || body.deliveryLabel || existingSnapshot.deliveryLabel || '',
-      deliveryMethod: body.delivery_method || body.deliveryMethod || existingSnapshot.deliveryMethod || 'Direct Classroom Delivery',
-      deliveryLocation: body.delivery_location || body.deliveryLocation || existingSnapshot.deliveryLocation || 'Directly to Your Classroom',
+      deliveryMethod: body.delivery_method || body.deliveryMethod || existingSnapshot.deliveryMethod || 'Direct Campus Delivery',
+      deliveryLocation: body.delivery_location || body.deliveryLocation || existingSnapshot.deliveryLocation || 'Directly to Your Block',
       deliveryMessage: body.delivery_message || body.deliveryMessage || existingSnapshot.deliveryMessage || '',
-      classroomDeliveryStatus: body.classroom_delivery_status || body.classroomDeliveryStatus || existingSnapshot.classroomDeliveryStatus || 'active',
+      deliveryStatus: body.delivery_status || body.classroom_delivery_status || body.classroomDeliveryStatus || body.deliveryStatus || existingSnapshot.deliveryStatus || existingSnapshot.classroomDeliveryStatus || 'active',
       etaMs: newEtaMs,
       isOverridden: true,
       overriddenAt: now,

@@ -3,10 +3,10 @@ export async function getStudentByUserId(db, userId) {
     const stmt = db.prepare(`
       SELECT s.id, s.name, s.roll_number, s.phone, s.email, s.avatar_url, s.academic_profile_completed,
              s.college_id, s.branch_id, s.study_year_id as year, s.semester_id as semester, s.section,
-             s.block_id, s.classroom_id,
+             s.block_id,
              c.name as college_name, b.name as branch_name,
              ay.label as year_label, sem.label as semester_label, sec.name as section_name,
-             bl.name as block_name, cl.name as classroom_name
+             bl.name as block_name
       FROM students s
       LEFT JOIN colleges c ON s.college_id = c.id
       LEFT JOIN branches b ON s.branch_id = b.id
@@ -14,7 +14,6 @@ export async function getStudentByUserId(db, userId) {
       LEFT JOIN semesters sem ON s.semester_id = sem.id
       LEFT JOIN sections sec ON s.section = sec.id
       LEFT JOIN blocks bl ON s.block_id = bl.id
-      LEFT JOIN classrooms cl ON s.classroom_id = cl.id
       WHERE s.id = ?
     `).bind(userId);
     
@@ -27,8 +26,7 @@ export async function getStudentByUserId(db, userId) {
         result.branch_id &&
         result.year &&
         result.section &&
-        result.block_id &&
-        (result.classroom_id || result.classroom_name)
+        result.block_id
       );
     }
     return result;
@@ -49,8 +47,7 @@ export async function getStudentByUserId(db, userId) {
         result.branch_id &&
         result.year &&
         result.section &&
-        result.block_id &&
-        result.classroom_id
+        result.block_id
       );
     }
     return result;
@@ -76,8 +73,8 @@ export async function verifyStudentAcademicProfile(db, studentId) {
     return {
       valid: false,
       error: 'PROFILE_COMPLETION_REQUIRED',
-      message: 'Please provide your academic details before placing your first order. This helps us deliver your orders to the correct classroom.',
-      missingFields: ['college', 'branch', 'year', 'section', 'block', 'classroom', 'roll_number']
+      message: 'Please provide your academic details before placing your first order. This helps us deliver your orders to the correct block.',
+      missingFields: ['college', 'branch', 'year', 'section', 'block', 'roll_number']
     };
   }
 
@@ -87,14 +84,13 @@ export async function verifyStudentAcademicProfile(db, studentId) {
   if (!student.year) missingFields.push('academic_year');
   if (!student.section) missingFields.push('section');
   if (!student.block_id) missingFields.push('block');
-  if (!student.classroom_id && !student.classroom_name) missingFields.push('classroom');
   if (!student.roll_number || !student.roll_number.trim()) missingFields.push('roll_number');
 
   if (missingFields.length > 0 || !student.academic_profile_completed) {
     return {
       valid: false,
       error: 'PROFILE_COMPLETION_REQUIRED',
-      message: 'Please provide your academic details before placing your first order. This helps us deliver your orders to the correct classroom.',
+      message: 'Please provide your academic details before placing your first order. This helps us deliver your orders to the correct block.',
       missingFields,
       student
     };
@@ -119,8 +115,7 @@ export async function upsertStudent(db, studentData) {
     study_year_id, 
     semester_id, 
     section, 
-    block_id, 
-    classroom_id 
+    block_id
   } = studentData;
   const now = Date.now();
 
@@ -154,21 +149,6 @@ export async function upsertStudent(db, studentData) {
     if (secRow) finalSectionId = secRow.id;
   }
 
-  // Auto-create classroom if a manual string is provided instead of a UUID
-  let finalClassroomId = classroom_id || null;
-  if (finalClassroomId && !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(finalClassroomId)) {
-    // Try to find existing classroom with this name in this block
-    const existingClassroom = await db.prepare('SELECT id FROM classrooms WHERE name = ? AND block_id = ?').bind(finalClassroomId, finalBlockId).first();
-    if (existingClassroom) {
-      finalClassroomId = existingClassroom.id;
-    } else {
-      const newId = crypto.randomUUID();
-      await db.prepare('INSERT INTO classrooms (id, name, block_id, status) VALUES (?, ?, ?, ?)')
-        .bind(newId, finalClassroomId, finalBlockId, 'active').run();
-      finalClassroomId = newId;
-    }
-  }
-
   // Compute profile completion status
   const isComplete = Boolean(
     cleanRollNumber &&
@@ -176,18 +156,17 @@ export async function upsertStudent(db, studentData) {
     branch_id &&
     study_year_id &&
     finalSectionId &&
-    finalBlockId &&
-    finalClassroomId
+    finalBlockId
   ) ? 1 : 0;
 
   const stmt = db.prepare(`
     INSERT INTO students (
       id, roll_number, name, phone, email, avatar_url,
       college_id, branch_id, study_year_id, semester_id,
-      section, block_id, classroom_id, academic_profile_completed,
+      section, block_id, academic_profile_completed,
       account_status, created_at, updated_at
     )
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       roll_number = excluded.roll_number,
       name = excluded.name,
@@ -200,11 +179,10 @@ export async function upsertStudent(db, studentData) {
       semester_id = excluded.semester_id,
       section = excluded.section,
       block_id = excluded.block_id,
-      classroom_id = excluded.classroom_id,
       academic_profile_completed = excluded.academic_profile_completed,
       updated_at = excluded.updated_at
     RETURNING id, name, roll_number, phone, email, avatar_url, college_id, branch_id,
-              study_year_id as year, semester_id as semester, section, block_id, classroom_id,
+              study_year_id as year, semester_id as semester, section, block_id,
               academic_profile_completed
   `).bind(
     id, 
@@ -219,7 +197,6 @@ export async function upsertStudent(db, studentData) {
     semester_id || 's_1', 
     finalSectionId || null, 
     finalBlockId || null, 
-    finalClassroomId, 
     isComplete, 
     now, 
     now

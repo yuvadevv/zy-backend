@@ -78,6 +78,7 @@ const env = {
   RAZORPAY_KEY_SECRET: process.env.RAZORPAY_KEY_SECRET,
   RAZORPAY_WEBHOOK_SECRET: process.env.RAZORPAY_WEBHOOK_SECRET,
   PAYMENT_MODE: process.env.PAYMENT_MODE || 'razorpay',
+  CRON_SECRET: process.env.CRON_SECRET,
   // Fail-closed: on Vercel default to production so dev auth/mock-payment bypasses can never be active by accident
   ENVIRONMENT: process.env.ENVIRONMENT || (process.env.VERCEL === '1' ? 'production' : 'development'),
   FIREBASE_PROJECT_ID: process.env.FIREBASE_PROJECT_ID,

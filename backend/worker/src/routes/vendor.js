@@ -386,7 +386,7 @@ export async function handleVendorVerifyCollection(request, env, context) {
     const credential = body.credential || body.token || body.code || '';
     const vendorId = context.vendor.id;
     const vendorType = context.vendor.vendor_type || 'printing';
-    const businessType = vendorType === 'canteen' ? 'food' : vendorType === 'mess' ? 'mess' : 'printing';
+    const businessType = vendorType === 'canteen' ? 'food' : 'printing';
 
     const result = await verifyAndRedeemTicket(env.DB, {
       credential,

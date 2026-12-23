@@ -1,17 +1,35 @@
 import { errorResponse, successResponse } from '../../utils/response.js';
 import { hasPermission } from './roles.js';
 
+// Owner (super_admin) and staff holding the permission (or its whole 'notifications' section) may use these pages.
+// Counter/food staff never can. Falls back to the older role tables for legacy admins.
+async function allowed(env, context, action) {
+  const a = context?.admin;
+  if (!a) return false;
+  if (a.role === 'super_admin') return true;
+  const perms = a.permissions || [];
+  if (perms.includes(action) || perms.includes('notifications')) return true;
+  if (perms.some((p) => String(p).startsWith('foodvendor:'))) return false;
+  return hasPermission(env.DB, a.id, action);
+}
+
 export async function handlePostNotification(request, env, context) {
   try {
-    const hasAccess = await hasPermission(env.DB, context.admin.id, 'notifications.manage');
+    const hasAccess = await allowed(env, context, 'notifications.manage');
     if (!hasAccess) return errorResponse('FORBIDDEN', 'Insufficient permissions', 403);
 
     const body = await request.json();
-    const { title, message, category, icon, action_label, action_url, audience_type, audience_filter } = body;
+    const { category, icon, action_label, action_url, audience_type } = body;
+    const audience_filter = body.audience_filter && typeof body.audience_filter === 'object' ? body.audience_filter : {};
+    const title = String(body.title || '').trim();
+    const message = String(body.message || '').trim();
 
     if (!title || !message || !category || !icon || !audience_type) {
       return errorResponse('BAD_REQUEST', 'Missing required fields', 400);
     }
+    if (title.length > 100) return errorResponse('BAD_REQUEST', 'Title must be 100 characters or fewer', 400);
+    if (message.length > 500) return errorResponse('BAD_REQUEST', 'Message must be 500 characters or fewer', 400);
+    if (action_url && !/^(\/|https:\/\/)/.test(String(action_url))) return errorResponse('BAD_REQUEST', 'Link must start with / or https://', 400);
 
     const notificationId = crypto.randomUUID();
     const now = Date.now();
@@ -23,9 +41,10 @@ export async function handlePostNotification(request, env, context) {
       const { results } = await env.DB.prepare(`SELECT id FROM students WHERE account_status = 'active'`).all();
       targetUsers = results.map(r => r.id);
     } else if (audience_type === 'individual') {
-      const selectedIds = audience_filter.selected_users || [];
+      const selectedIds = [...new Set((Array.isArray(audience_filter.selected_users) ? audience_filter.selected_users : []).map(String))];
       if (selectedIds.length === 0) return errorResponse('BAD_REQUEST', 'No users selected', 400);
-      
+      if (selectedIds.length > 90) return errorResponse('BAD_REQUEST', 'Select at most 90 students, or use a branch/year audience instead', 400);
+
       const placeholders = selectedIds.map(() => '?').join(',');
       const { results } = await env.DB.prepare(`SELECT id FROM students WHERE id IN (${placeholders})`).bind(...selectedIds).all();
       targetUsers = results.map(r => r.id);
@@ -33,9 +52,11 @@ export async function handlePostNotification(request, env, context) {
       let query = `SELECT id FROM students WHERE account_status = 'active'`;
       const params = [];
       
-      const branches = audience_filter.branches || [];
-      const sections = audience_filter.sections || [];
-      const years = audience_filter.years || [];
+      const branches = Array.isArray(audience_filter.branches) ? audience_filter.branches : [];
+      const sections = Array.isArray(audience_filter.sections) ? audience_filter.sections : [];
+      const years = Array.isArray(audience_filter.years) ? audience_filter.years : [];
+      if (branches.length + sections.length + years.length === 0) return errorResponse('BAD_REQUEST', 'Pick at least one branch, section or year', 400);
+      if (branches.length + sections.length + years.length > 90) return errorResponse('BAD_REQUEST', 'Too many filters selected', 400);
 
       if (branches.length > 0) {
         query += ` AND branch_id IN (${branches.map(() => '?').join(',')})`;
@@ -71,20 +92,26 @@ export async function handlePostNotification(request, env, context) {
       audience_type, JSON.stringify(audience_filter || {}), context.admin.id, 'sent', now, now, now
     ).run();
 
-    // Insert Recipients (Chunked to strictly satisfy Cloudflare D1 100-param limit: 10 rows * 7 params = 70 params)
-    const chunkSize = 10;
-    for (let i = 0; i < targetUsers.length; i += chunkSize) {
-      const chunk = targetUsers.slice(i, i + chunkSize);
-      let insertQuery = `INSERT INTO notification_recipients (id, notification_id, user_id, delivery_status, delivered_at, created_at, updated_at) VALUES `;
+    // Insert recipients: 14 rows x 7 params = 98 (D1 allows 100 per statement); statements are sent in batches of 20
+    // so a whole-campus notification is a handful of round trips instead of hundreds.
+    const rowsPerStatement = 14;
+    const statements = [];
+    for (let i = 0; i < targetUsers.length; i += rowsPerStatement) {
+      const chunk = targetUsers.slice(i, i + rowsPerStatement);
+      const insertQuery = `INSERT OR IGNORE INTO notification_recipients (id, notification_id, user_id, delivery_status, delivered_at, created_at, updated_at) VALUES ${chunk.map(() => '(?, ?, ?, ?, ?, ?, ?)').join(', ')}`;
       const insertParams = [];
-      
-      chunk.forEach((userId, idx) => {
-        insertQuery += `(?, ?, ?, ?, ?, ?, ?)`;
-        if (idx < chunk.length - 1) insertQuery += `, `;
-        insertParams.push(crypto.randomUUID(), notificationId, userId, 'delivered', now, now, now);
-      });
-      
-      await env.DB.prepare(insertQuery).bind(...insertParams).run();
+      for (const userId of chunk) insertParams.push(crypto.randomUUID(), notificationId, userId, 'delivered', now, now, now);
+      statements.push(env.DB.prepare(insertQuery).bind(...insertParams));
+    }
+    try {
+      for (let i = 0; i < statements.length; i += 20) {
+        await env.DB.batch(statements.slice(i, i + 20));
+      }
+    } catch (insErr) {
+      // Never leave a half-delivered notification behind
+      await env.DB.prepare('DELETE FROM notification_recipients WHERE notification_id = ?').bind(notificationId).run().catch(() => {});
+      await env.DB.prepare('DELETE FROM notifications WHERE id = ?').bind(notificationId).run().catch(() => {});
+      throw insErr;
     }
 
     // Audit Log
@@ -102,7 +129,7 @@ export async function handlePostNotification(request, env, context) {
 
 export async function handleGetNotifications(request, env, context) {
   try {
-    const hasAccess = await hasPermission(env.DB, context.admin.id, 'notifications.view');
+    const hasAccess = await allowed(env, context, 'notifications.view');
     if (!hasAccess) return errorResponse('FORBIDDEN', 'Insufficient permissions', 403);
 
     const url = new URL(request.url);
@@ -137,7 +164,7 @@ export async function handleGetNotifications(request, env, context) {
 
 export async function handleGetNotificationStats(request, env, context, id) {
   try {
-    const hasAccess = await hasPermission(env.DB, context.admin.id, 'notifications.view');
+    const hasAccess = await allowed(env, context, 'notifications.view');
     if (!hasAccess) return errorResponse('FORBIDDEN', 'Insufficient permissions', 403);
 
     const stats = await env.DB.prepare(`
@@ -158,7 +185,7 @@ export async function handleGetNotificationStats(request, env, context, id) {
 
 export async function handleGetNotificationUsers(request, env, context) {
   try {
-    const hasAccess = await hasPermission(env.DB, context.admin.id, 'notifications.view');
+    const hasAccess = await allowed(env, context, 'notifications.view');
     if (!hasAccess) return errorResponse('FORBIDDEN', 'Insufficient permissions', 403);
 
     const url = new URL(request.url);
@@ -225,9 +252,11 @@ export async function handlePatchNotification(request, env, context, id) {
 
 export async function handleDeleteNotification(request, env, context, id) {
   try {
-    const hasAccess = await hasPermission(env.DB, context.admin.id, 'notifications.manage');
+    const hasAccess = await allowed(env, context, 'notifications.manage');
     if (!hasAccess) return errorResponse('FORBIDDEN', 'Insufficient permissions', 403);
 
+    await env.DB.prepare(`DELETE FROM notification_recipients WHERE notification_id = ?`).bind(id).run();
+    await env.DB.prepare(`DELETE FROM notification_reads WHERE notification_id = ?`).bind(id).run().catch(() => {}); // table may not exist yet
     await env.DB.prepare(`DELETE FROM notifications WHERE id = ?`).bind(id).run();
     return successResponse({ success: true });
   } catch (err) {

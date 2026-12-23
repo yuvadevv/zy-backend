@@ -246,7 +246,7 @@ export async function handleVerifyPayment(request, env, context) {
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).bind(
       internalOrderId, publicOrderId, studentId, 'received', isAnomaly ? 'anomaly' : 'processing',
-      orderType, 'classroom', deliveryBuilding, deliveryRoom,
+      orderType, 'campus', deliveryBuilding, deliveryRoom,
       orderTotal.platformFee, 0, orderTotal.deliveryFee, finalDiscount, orderTotal.grandTotal,
       finalEtaMs, nowMs, nowMs, payload.couponCode || null,
       payload.offerCode || null, payload.offerId || null,
@@ -534,13 +534,10 @@ export async function handlePaymentWebhook(request, env) {
 
         if (foodCheckout && foodCheckout.payment_status !== 'paid') {
           const now = Date.now();
-          // Shared settlement: re-reserves stock for expired orders, flags refund if impossible
-          const settled = await settleFoodPayment(env.DB, { checkoutId: foodCheckout.id }, paymentEntity.id, 'razorpay_webhook');
-          if (settled.refundRequired) {
-            console.error(`[FOOD_REFUND_REQUIRED] checkout=${foodCheckout.id} payment=${paymentEntity.id}`);
-          }
+          // Shared settlement: paid orders are always honoured (no refund system)
+          await settleFoodPayment(env.DB, { checkoutId: foodCheckout.id }, paymentEntity.id, 'razorpay_webhook');
 
-          if (foodCheckout.student_id && !(settled && settled.refundRequired)) {
+          if (foodCheckout.student_id) {
             sendUnifiedNotification(env, {
               studentId: foodCheckout.student_id,
               title: 'Payment Successful 🎉',
@@ -564,15 +561,12 @@ export async function handlePaymentWebhook(request, env) {
         `).bind(orderId).first();
 
         if (foodOrder && foodOrder.payment_status !== 'paid') {
-          const settledOne = await settleFoodPayment(
+          await settleFoodPayment(
             env.DB,
             foodOrder.checkout_id ? { checkoutId: foodOrder.checkout_id } : { orderId: foodOrder.id },
             paymentEntity.id,
             'razorpay_webhook'
           );
-          if (settledOne.refundRequired) {
-            console.error(`[FOOD_REFUND_REQUIRED] order=${foodOrder.id} payment=${paymentEntity.id}`);
-          }
         }
       } else if (eventType === 'payment.failed') {
         const paymentEntity = event.payload.payment.entity;

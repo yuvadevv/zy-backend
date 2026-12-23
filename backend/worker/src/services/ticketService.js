@@ -1,4 +1,4 @@
-// Unified Secure Collection Ticket Service (Printing, Food, Mess)
+// Unified Secure Collection Ticket Service (Printing, Food)
 // Uses CSPRNG tokens, SHA-256 token hashing, atomic one-time redemption, and audit logging.
 
 async function sha256Hex(input) {

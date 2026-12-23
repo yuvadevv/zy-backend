@@ -344,15 +344,28 @@ export async function handleGetOrders(request, env, context) {
     const studentId = context.user.id;
     if (!studentId) return errorResponse('UNAUTHORIZED', 'Unauthorized', 401);
 
-    const orders = await env.DB.prepare(`
-      SELECT public_id, status, grand_total, created_at, estimated_delivery, delivery_type, fulfilment_mode, delivery_block, pickup_location
-      FROM orders
-      WHERE student_id = ? AND status != 'payment_pending'
-      ORDER BY created_at DESC
-    `).bind(studentId).all();
+    let orders;
+    try {
+      orders = await env.DB.prepare(`
+        SELECT public_id, status, grand_total, created_at, estimated_delivery, delivery_type, fulfilment_mode, delivery_block, pickup_location
+        FROM orders
+        WHERE student_id = ? AND status != 'payment_pending'
+        ORDER BY created_at DESC
+      `).bind(studentId).all();
+    } catch (colErr) {
+      // Database without the three-mode printing migration (0014): still show the student's orders
+      if (!/no such column/i.test(String(colErr?.message || colErr))) throw colErr;
+      orders = await env.DB.prepare(`
+        SELECT public_id, status, grand_total, created_at, estimated_delivery, delivery_type
+        FROM orders
+        WHERE student_id = ? AND status != 'payment_pending'
+        ORDER BY created_at DESC
+      `).bind(studentId).all();
+    }
 
     return successResponse({ orders: orders.results });
   } catch (err) {
+    console.error('Get Orders Error:', err?.message || err);
     return errorResponse('SERVER_ERROR', 'Failed to fetch orders', 500);
   }
 }
@@ -377,13 +390,11 @@ export async function handleGetOrder(request, env, context) {
              s.study_year_id as study_year,
              s.section,
              c.name as college,
-             cl.name as classroom_name,
              bl.name as block_name
       FROM orders o
       LEFT JOIN students s ON o.student_id = s.id
       LEFT JOIN branches b ON s.branch_id = b.id
       LEFT JOIN colleges c ON s.college_id = c.id
-      LEFT JOIN classrooms cl ON o.delivery_room = cl.id
       LEFT JOIN blocks bl ON cl.block_id = bl.id
       WHERE o.public_id = ? AND o.student_id = ?
     `).bind(publicId, studentId).first();

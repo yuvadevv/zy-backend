@@ -101,7 +101,8 @@ export async function verifyAuth(request, env) {
         user: {
           id: userId,
           email: payload.email
-        }
+        },
+        userId
       }
     };
   } catch (error) {
