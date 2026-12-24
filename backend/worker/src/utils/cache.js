@@ -31,6 +31,11 @@ export async function getOrSetCache(key, ttlMs, fetcher) {
       })
       .catch((err) => {
         if (inFlight.get(key) === promise) inFlight.delete(key);
+        // Database hiccup: keep serving the last good (even if expired) answer for up to 10 minutes instead of failing every user.
+        if (entry && entry.value !== undefined && now - entry.expiresAt < 10 * 60 * 1000) {
+          console.warn(`[cache] serving stale '${key}' after error:`, err?.message || err);
+          return entry.value;
+        }
         throw err;
       });
 

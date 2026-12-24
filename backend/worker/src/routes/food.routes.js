@@ -1,3 +1,4 @@
+import { getOrSetCache } from '../utils/cache.js';
 import { listSlotOptions } from '../services/foodPickupSlots.js';
 import { Router } from '../core/Router.js';
 import { submitFoodUtrPayment } from '../services/foodUpiService.js';
@@ -273,7 +274,8 @@ foodRouter.get('/vendor/menu/export-csv', requireFoodVendorAuth, handleVendorExp
 foodRouter.get('/pickup-slots', async (req, env) => {
   try {
     const ids = (new URL(req.url).searchParams.get('vendorIds') || '').split(',').map((x) => x.trim()).filter(Boolean);
-    const data = await listSlotOptions(env.DB, { vendorIds: ids });
+    // 3s cache + coalescing: a rush of students opening the dish page must not become a rush of database queries
+    const { value: data } = await getOrSetCache(`food:slots:${ids.sort().join(',')}:${Math.floor(Date.now() / 60000)}`, 3000, () => listSlotOptions(env.DB, { vendorIds: ids }));
     return new Response(JSON.stringify({ success: true, data }), { headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' } });
   } catch (err) {
     console.error('Pickup slots error:', err);

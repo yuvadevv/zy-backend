@@ -87,6 +87,13 @@ const env = {
   FIREBASE_SERVICE_ACCOUNT_KEY: process.env.FIREBASE_SERVICE_ACCOUNT_KEY
 };
 
+// Hard limits so one bad/huge request can never exhaust memory or hold a socket forever
+const MAX_BODY_BYTES = Number(process.env.MAX_BODY_BYTES) || 30 * 1024 * 1024;
+
+// A stray error must be logged, not take the whole server (and every user) down
+process.on('uncaughtException', (err) => console.error('[uncaughtException]', err));
+process.on('unhandledRejection', (reason) => console.error('[unhandledRejection]', reason));
+
 const server = http.createServer(async (req, res) => {
   const allowedOrigin = resolveAllowedOrigin(req.headers.origin, process.env);
   if (allowedOrigin) {
@@ -110,7 +117,16 @@ const server = http.createServer(async (req, res) => {
     let bodyBuffer = null;
     if (req.method !== 'GET' && req.method !== 'HEAD') {
       const chunks = [];
+      let received = 0;
       for await (const chunk of req) {
+        received += chunk.length;
+        if (received > MAX_BODY_BYTES) {
+          res.statusCode = 413;
+          res.setHeader('Content-Type', 'application/json');
+          res.end(JSON.stringify({ error: 'Request body too large' }));
+          req.destroy();
+          return;
+        }
         chunks.push(chunk);
       }
       if (chunks.length > 0) {
@@ -137,7 +153,7 @@ const server = http.createServer(async (req, res) => {
     });
 
     const ctx = {
-      waitUntil: (p) => Promise.resolve(p),
+      waitUntil: (p) => Promise.resolve(p).catch((e) => console.error('waitUntil task failed:', e?.message || e)),
       passThroughOnException: () => { }
     };
 
@@ -149,7 +165,9 @@ const server = http.createServer(async (req, res) => {
     });
 
     if (webResponse.body) {
-      Readable.fromWeb(webResponse.body).pipe(res);
+      const rs = Readable.fromWeb(webResponse.body);
+      rs.on('error', () => res.destroy());
+      rs.pipe(res);
     } else {
       res.end();
     }
@@ -161,6 +179,11 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
+server.requestTimeout = 60_000;
+server.headersTimeout = 15_000;
+server.keepAliveTimeout = 65_000;
+server.maxHeadersCount = 100;
+
 if (process.env.VERCEL !== '1') {
   server.listen(PORT, () => {
     console.log(`\n🚀 BLINTZY Backend running on http://localhost:${PORT}`);
@@ -170,7 +193,7 @@ if (process.env.VERCEL !== '1') {
     // Run temporary document cleanup every hour
     setInterval(() => {
       const scheduledCtx = {
-        waitUntil: (p) => Promise.resolve(p),
+        waitUntil: (p) => Promise.resolve(p).catch((e) => console.error('waitUntil task failed:', e?.message || e)),
         passThroughOnException: () => {}
       };
       worker.scheduled({ cron: '0 * * * *', scheduledTime: Date.now() }, env, scheduledCtx)

@@ -158,7 +158,9 @@ export default {
         console.log('[STAGING] Skipping ensureDefaultBanners on cold start (database pre-migrated).');
       }
     } else {
-      await ensureDefaultBanners(env);
+      // One-time DB bootstrap (tables / default banners) is idempotent and the tables already exist in a migrated DB, so it must
+      // never hold up the first request of a cold start (it cost ~7s of white splash screen after idle).
+      ensureDefaultBanners(env).catch((e) => console.error('Background init failed:', e));
     }
 
     // 3. Route dispatch
