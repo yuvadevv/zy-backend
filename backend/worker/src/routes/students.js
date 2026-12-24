@@ -91,10 +91,27 @@ export async function handlePutMe(request, env, context) {
       study_year_id: body.study_year_id !== undefined ? body.study_year_id : existing?.year,
       semester_id: body.semester_id !== undefined ? body.semester_id : (existing?.semester || 's_1'),
       section: parseOptional(body.section, existing?.section),
-      block_id: parseOptional(body.block_id, existing?.block_id),
-      classroom_id: parseOptional(body.classroom_id, existing?.classroom_id)
+      block_id: parseOptional(body.block_id, existing?.block_id)
     };
     
+    // Format checks on anything the student just typed
+    if (body.name !== undefined) {
+      studentData.name = String(body.name).replace(/\s+/g, ' ').trim();
+      if (studentData.name.length < 2 || studentData.name.length > 80) return errorResponse('BAD_REQUEST', 'Full name must be 2 to 80 characters', 400);
+    }
+    if (body.phone !== undefined) {
+      const digits = String(body.phone).replace(/\D/g, '').slice(-10);
+      if (!/^[6-9]\d{9}$/.test(digits)) return errorResponse('BAD_REQUEST', 'Enter a valid 10-digit mobile number', 400);
+      studentData.phone = digits;
+    }
+    if (body.roll_number !== undefined) {
+      studentData.roll_number = String(body.roll_number).trim().toUpperCase();
+      if (!/^[A-Z0-9][A-Z0-9\-_/.]{4,19}$/.test(studentData.roll_number)) return errorResponse('BAD_REQUEST', 'Roll number must be 5 to 20 letters or numbers', 400);
+    }
+    if (body.section !== undefined && body.section !== '' && !/^[A-Za-z0-9]{1,3}$/.test(String(body.section).trim())) {
+      return errorResponse('BAD_REQUEST', 'Invalid section', 400);
+    }
+
     // Validate required fields for academic profile completion
     const requiredFields = [
       { key: 'name', label: 'Full Name' },
@@ -104,8 +121,7 @@ export async function handlePutMe(request, env, context) {
       { key: 'branch_id', label: 'Branch / Department' },
       { key: 'study_year_id', label: 'Academic Year' },
       { key: 'section', label: 'Section' },
-      { key: 'block_id', label: 'Block' },
-      { key: 'classroom_id', label: 'Classroom Number' }
+      { key: 'block_id', label: 'Block' }
     ];
 
     for (const field of requiredFields) {

@@ -1,4 +1,5 @@
 import { errorResponse, successResponse } from '../utils/response.js';
+import { verifyAndRedeemTicket } from '../services/ticketService.js';
 import { getOrders, getOrderDetails, updateAdminOrdersBulk, updateAdminOrderStatus, getCommonManualBatches, validateImportOrders } from '../services/adminService.js';
 import { getVendorDashboardStats, getVendorDocumentAccess, getVendorDocuments, getVendorActivity, getVendorProfile, updateVendorProfile, updateVendorOrderStatus, getVendorOrders, getVendorOrderDetails } from '../services/vendorService.js';
 
@@ -259,6 +260,31 @@ export async function handleVendorGetDocumentAccess(request, env, context, docum
 export async function handleVendorPasswordChanged(request, env, context) {
   try {
     const vendorId = context.vendor.id;
+    const supabaseUserId = context.vendor.supabase_user_id;
+    const body = await request.json().catch(() => ({}));
+    const newPassword = typeof body?.newPassword === 'string' ? body.newPassword : '';
+
+    if (newPassword) {
+      if (newPassword.length < 8) {
+        return errorResponse('BAD_REQUEST', 'Password must be at least 8 characters long.', 400);
+      }
+      if (!env.SUPABASE_URL || !env.SUPABASE_SERVICE_ROLE_KEY || !supabaseUserId) {
+        return errorResponse('SERVER_ERROR', 'Authentication provider not configured for password update.', 500);
+      }
+      const sbRes = await fetch(`${env.SUPABASE_URL}/auth/v1/admin/users/${supabaseUserId}`, {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          'apikey': env.SUPABASE_SERVICE_ROLE_KEY,
+          'Authorization': `Bearer ${env.SUPABASE_SERVICE_ROLE_KEY}`
+        },
+        body: JSON.stringify({ password: newPassword })
+      });
+      if (!sbRes.ok) {
+        return errorResponse('BAD_REQUEST', 'Failed to update password with authentication provider.', 400);
+      }
+    }
+
     await env.DB.prepare(`UPDATE vendors SET password_change_required = 0 WHERE id = ?`).bind(vendorId).run();
     return successResponse({ success: true });
   } catch (err) {
@@ -317,5 +343,182 @@ export async function handleVendorPatchProfile(request, env, context) {
   } catch (err) {
     console.error('Vendor Patch Profile Error:', err);
     return errorResponse('SERVER_ERROR', 'Failed to update vendor profile', 500);
+  }
+}
+
+
+export async function handleGetVendorPricing(request, env, context) {
+  try {
+    const { resolveFulfilmentPricing } = await import('../services/pricingService.js');
+    const vendorRow = await env.DB.prepare(
+      `SELECT id, name, fulfilment_mode, status FROM vendors WHERE id = ?`
+    ).bind(context.vendor.id).first();
+
+    const baseRes = await env.DB.prepare(
+      `SELECT setting_value FROM platform_settings WHERE setting_key = 'pricing_settings'`
+    ).first().catch(() => null);
+    const modesRes = await env.DB.prepare(
+      `SELECT setting_value FROM platform_settings WHERE setting_key = 'printing_pricing_modes'`
+    ).first().catch(() => null);
+
+    let basePricing = null;
+    let modesPricing = null;
+    try { if (baseRes?.setting_value) basePricing = JSON.parse(baseRes.setting_value); } catch {}
+    try { if (modesRes?.setting_value) modesPricing = JSON.parse(modesRes.setting_value); } catch {}
+
+    const pricing = resolveFulfilmentPricing(vendorRow?.fulfilment_mode || null, basePricing, modesPricing);
+
+    return successResponse({
+      vendor: vendorRow || context.vendor,
+      fulfilmentMode: vendorRow?.fulfilment_mode || null,
+      pricing,
+      readOnly: true
+    });
+  } catch (err) {
+    console.error('Vendor Pricing Error:', err);
+    return errorResponse('SERVER_ERROR', 'Failed to load vendor pricing', 500);
+  }
+}
+
+export async function handleVendorVerifyCollection(request, env, context) {
+  try {
+    const body = await request.json().catch(() => ({}));
+    const credential = body.credential || body.token || body.code || '';
+    const vendorId = context.vendor.id;
+    const vendorType = context.vendor.vendor_type || 'printing';
+    const businessType = vendorType === 'canteen' ? 'food' : 'printing';
+
+    const result = await verifyAndRedeemTicket(env.DB, {
+      credential,
+      vendorId,
+      businessType,
+      isOrderPaidFn: async (orderId) => {
+        if (businessType === 'food') {
+          const ford = await env.DB.prepare(
+            `SELECT payment_status, order_status FROM food_orders WHERE id = ? OR order_number = ? LIMIT 1`
+          ).bind(orderId, orderId).first().catch(() => null);
+          return ford?.payment_status === 'paid' && !['cancelled', 'refunded'].includes(ford?.order_status);
+        }
+        const ord = await env.DB.prepare(
+          `SELECT payment_status, status FROM orders WHERE internal_id = ? OR public_id = ? LIMIT 1`
+        ).bind(orderId, orderId).first().catch(() => null);
+        return ord?.payment_status === 'paid' && !['cancelled', 'refunded'].includes(ord?.status);
+      }
+    });
+
+    if (!result.ok) {
+      return errorResponse(result.code, result.message, result.status || 400);
+    }
+
+    // Mark the order as collected/delivered; if order update fails, roll back ticket to 'active'
+    const now = Date.now();
+    try {
+      let orderUpdateRes;
+      if (businessType === 'food') {
+        orderUpdateRes = await env.DB.prepare(`
+          UPDATE food_orders SET order_status = 'collected', updated_at = ?
+          WHERE (id = ? OR order_number = ?) AND vendor_id = ?
+        `).bind(now, result.ticket.order_id, result.ticket.order_id, vendorId).run();
+      } else {
+        orderUpdateRes = await env.DB.prepare(`
+          UPDATE orders SET status = 'delivered', updated_at = ?
+          WHERE (internal_id = ? OR public_id = ?) AND vendor_id = ?
+        `).bind(now, result.ticket.order_id, result.ticket.order_id, vendorId).run();
+      }
+      if (!orderUpdateRes?.meta?.changes) {
+        throw new Error('Order row not updated');
+      }
+    } catch (orderErr) {
+      const rbRes = await env.DB.prepare(`
+        UPDATE collection_tickets
+        SET status = 'active', redeemed_at = NULL, redeemed_by_vendor_id = NULL,
+            redeemed_by_staff_id = NULL, verification_method = NULL, updated_at = ?
+        WHERE id = ? AND status = 'redeemed' AND redeemed_at = ? AND redeemed_by_vendor_id = ?
+      `).bind(Date.now(), result.ticket.id, result.ticket.redeemed_at, vendorId).run().catch((rbErr) => {
+        console.error('CRITICAL_ROLLBACK_FAILED', { ticketId: result.ticket.id, orderId: result.ticket.order_id, vendorId, error: rbErr?.message });
+        return null;
+      });
+      if (!rbRes?.meta?.changes) {
+        await env.DB.prepare(`
+          INSERT INTO collection_audit_logs (
+            id, ticket_id, order_id, business_type, vendor_id, result, reason, created_at
+          ) VALUES (?, ?, ?, ?, ?, 'ROLLBACK_FAILED', ?, ?)
+        `).bind(
+          `cal_${crypto.randomUUID().replace(/-/g, '')}`,
+          result.ticket.id,
+          result.ticket.order_id,
+          businessType,
+          vendorId,
+          orderErr?.message || 'Order update failed and rollback did not revert ticket',
+          Date.now()
+        ).run().catch(() => {});
+      }
+      return errorResponse('SERVER_ERROR', 'Failed to update order status; collection rolled back', 500);
+    }
+
+    return successResponse({
+      code: result.code,
+      message: result.message,
+      ticket: result.ticket
+    });
+  } catch (err) {
+    console.error('Vendor Verify Collection Error:', err);
+    return errorResponse('SERVER_ERROR', 'Failed to verify collection ticket', 500);
+  }
+}
+
+export async function handleVendorGetReports(request, env, context) {
+  try {
+    const vendorId = context.vendor.id;
+    const url = new URL(request.url);
+    const startMs = parseInt(url.searchParams.get('startMs') || '0', 10);
+    const endMs = parseInt(url.searchParams.get('endMs') || '0', 10);
+
+    let dateClause = '';
+    const params = [vendorId];
+    if (startMs > 0) {
+      dateClause += ' AND created_at >= ?';
+      params.push(startMs);
+    }
+    if (endMs > 0) {
+      dateClause += ' AND created_at <= ?';
+      params.push(endMs);
+    }
+
+    const summary = await env.DB.prepare(`
+      SELECT
+        COUNT(*) as totalOrders,
+        SUM(CASE WHEN payment_status = 'paid' THEN 1 ELSE 0 END) as paidOrders,
+        SUM(CASE WHEN payment_status != 'paid' AND status NOT IN ('cancelled', 'refunded') THEN 1 ELSE 0 END) as pendingOrders,
+        SUM(CASE WHEN status = 'cancelled' THEN 1 ELSE 0 END) as cancelledOrders,
+        SUM(CASE WHEN status = 'refunded' THEN 1 ELSE 0 END) as refundedOrders,
+        SUM(CASE WHEN status = 'delivered' THEN 1 ELSE 0 END) as collectedOrders,
+        COALESCE(SUM(CASE WHEN payment_status = 'paid' AND status NOT IN ('cancelled', 'refunded') THEN grand_total ELSE 0 END), 0) as grossPaidRevenue
+      FROM orders
+      WHERE vendor_id = ? AND status != 'draft'${dateClause}
+    `).bind(...params).first().catch(() => null);
+
+    const statusRows = await env.DB.prepare(`
+      SELECT status, COUNT(*) as count
+      FROM orders
+      WHERE vendor_id = ? AND status != 'draft'${dateClause}
+      GROUP BY status
+    `).bind(...params).all().catch(() => ({ results: [] }));
+
+    return successResponse({
+      summary: summary || {
+        totalOrders: 0,
+        paidOrders: 0,
+        pendingOrders: 0,
+        cancelledOrders: 0,
+        refundedOrders: 0,
+        collectedOrders: 0,
+        grossPaidRevenue: 0
+      },
+      statusBreakdown: statusRows.results || []
+    });
+  } catch (err) {
+    console.error('Vendor Get Reports Error:', err);
+    return errorResponse('SERVER_ERROR', 'Failed to fetch vendor reports', 500);
   }
 }

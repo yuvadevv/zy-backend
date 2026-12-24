@@ -1,7 +1,7 @@
 import { errorResponse, successResponse } from '../../utils/response.js';
 import { hasPermission } from './roles.js';
 
-const ALLOWED_ENTITIES = ['colleges', 'branches', 'academic_years', 'semesters', 'sections', 'blocks', 'classrooms'];
+const ALLOWED_ENTITIES = ['colleges', 'branches', 'academic_years', 'semesters', 'sections', 'blocks'];
 
 const ALLOWED_COLUMNS = {
   colleges: ['name', 'code', 'status'],
@@ -10,7 +10,6 @@ const ALLOWED_COLUMNS = {
   semesters: ['academic_year_id', 'label', 'value', 'status'],
   sections: ['name', 'status'],
   blocks: ['college_id', 'name', 'status'],
-  classrooms: ['block_id', 'name', 'status']
 };
 
 export async function handleGenericGet(request, env, context, entity) {
@@ -126,8 +125,6 @@ export async function handleGenericDelete(request, env, context, entity, id) {
   try {
     // Cascade-delete child entities where it is safe and expected
     if (entity === 'blocks') {
-      // Remove all classrooms belonging to this block first
-      await env.DB.prepare(`DELETE FROM classrooms WHERE block_id = ?`).bind(id).run();
     } else if (entity === 'semesters') {
       // Remove all sections belonging to this semester first
       await env.DB.prepare(`DELETE FROM sections WHERE semester_id = ?`).bind(id).run();

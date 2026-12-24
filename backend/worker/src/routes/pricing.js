@@ -1,36 +1,38 @@
 import { errorResponse, successResponse } from '../utils/response.js';
-import { calculateManualPrice, calculateOrderTotal, calculateOfferDiscount } from '../services/pricingService.js';
+import { calculateManualPrice, calculateOrderTotal, calculateOfferDiscount, resolveFulfilmentPricing } from '../services/pricingService.js';
 
 export async function handleCalculatePricing(request, env, context) {
   try {
     const body = await request.json();
-    const { items, deliveryMethod, couponCode } = body;
+    const { items, deliveryMethod, couponCode, fulfilmentMode } = body;
 
     if (!items || !Array.isArray(items)) {
       return errorResponse('BAD_REQUEST', 'Items array is required', 400);
     }
 
-    // Fetch pricing settings
-    const settingsResult = await env.DB.prepare(`SELECT setting_value FROM platform_settings WHERE setting_key = 'pricing_settings'`).first();
-    let pricingSettings = null;
-    if (settingsResult && settingsResult.setting_value) {
-      try {
-        pricingSettings = JSON.parse(settingsResult.setting_value);
-      } catch (e) {}
-    }
+    // Fetch pricing settings, mode-specific rates, launch pricing, and binding rules in parallel (1 round-trip)
+    const [settingsRows, rulesResult] = await Promise.all([
+      env.DB.prepare(
+        `SELECT setting_key, setting_value FROM platform_settings WHERE setting_key IN ('pricing_settings', 'printing_pricing_modes', 'launch_pricing_settings')`
+      ).all().catch(() => ({ results: [] })),
+      env.DB.prepare(`SELECT id, min_pages, max_pages, price, is_active FROM binding_pricing_rules`).all()
+    ]);
 
-    // Fetch launch pricing settings
-    const launchResult = await env.DB.prepare(`SELECT setting_value FROM platform_settings WHERE setting_key = 'launch_pricing_settings'`).first();
+    let basePricingSettings = null;
+    let printingPricingModes = null;
     let launchPricing = null;
-    if (launchResult && launchResult.setting_value) {
+    for (const row of settingsRows?.results || []) {
       try {
-        launchPricing = JSON.parse(launchResult.setting_value);
+        const parsed = JSON.parse(row.setting_value);
+        if (row.setting_key === 'pricing_settings') basePricingSettings = parsed;
+        else if (row.setting_key === 'printing_pricing_modes') printingPricingModes = parsed;
+        else if (row.setting_key === 'launch_pricing_settings') launchPricing = parsed;
       } catch (e) {}
     }
 
-    // Fetch binding pricing rules
-    const rulesResult = await env.DB.prepare(`SELECT id, min_pages, max_pages, price, is_active FROM binding_pricing_rules`).all();
+    const pricingSettings = resolveFulfilmentPricing(fulfilmentMode, basePricingSettings, printingPricingModes);
     const bindingRules = rulesResult.results || [];
+    const effectiveLaunchPricing = pricingSettings?.source === 'mode_specific' ? null : launchPricing;
 
     const itemSubtotals = [];
     const detailedItems = [];
@@ -74,7 +76,7 @@ export async function handleCalculatePricing(request, env, context) {
         item.requires_page_verification = true;
       }
 
-      const pricing = calculateManualPrice(pages, item.printOptions, pricingSettings, priceOverride, bindingRules, launchPricing);
+      const pricing = calculateManualPrice(pages, item.printOptions, pricingSettings, priceOverride, bindingRules, effectiveLaunchPricing);
       
       if (pricing.bindingError) {
         return errorResponse('BAD_REQUEST', pricing.bindingError, 400);

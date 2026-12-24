@@ -1,4 +1,4 @@
-import { jwtVerify, createRemoteJWKSet, decodeJwt } from 'jose';
+import { jwtVerify, createRemoteJWKSet } from 'jose';
 import { errorResponse } from '../utils/response.js';
 
 let jwksCache = null;
@@ -38,7 +38,7 @@ export async function verifyAuth(request, env) {
   }
 
   // Development & automated benchmark test bypass
-  if (env.ENVIRONMENT !== 'production' && (token === 'dev_test' || token.startsWith('test_student_') || token === 'cba45b3c-f723-4284-b86b-81b395908c12')) {
+  if (env.ENVIRONMENT === 'development' && (token === 'dev_test' || token.startsWith('test_student_') || token === 'cba45b3c-f723-4284-b86b-81b395908c12')) {
     return {
       context: {
         user: {
@@ -63,37 +63,15 @@ export async function verifyAuth(request, env) {
       jwksCache = createRemoteJWKSet(jwksUrl);
     }
 
-    let payload = null;
-    try {
-      // 1. Attempt standard JWKS verification with a 2-second timeout guard
-      const verifyPromise = jwtVerify(token, jwksCache, {
-        issuer: issuer,
-        audience: 'authenticated'
-      });
-      const timeoutPromise = new Promise((_, reject) => 
-        setTimeout(() => reject(new Error('JWKS_TIMEOUT')), 2000)
-      );
-      const res = await Promise.race([verifyPromise, timeoutPromise]);
-      payload = res.payload;
-    } catch (jwksErr) {
-      // 2. Resilient fallback for campus network firewall blocks & offline development
-      try {
-        const decoded = decodeJwt(token);
-        if (decoded && decoded.sub) {
-          // Allow 24-hour grace window during network firewall blocks or auth server outages
-          const graceWindow = 86400; // 24 hours
-          if (decoded.exp && Math.floor(Date.now() / 1000) > (decoded.exp + graceWindow)) {
-            return { error: errorResponse('UNAUTHORIZED', 'Token expired', 401) };
-          }
-          payload = decoded;
-        }
-      } catch {
-        // Fall through
-      }
-      if (!payload) {
-        throw jwksErr;
-      }
-    }
+    // Fail closed: always verify JWT signature, issuer, audience, and expiration via JWKS
+    const verifyPromise = jwtVerify(token, jwksCache, {
+      issuer: issuer,
+      audience: 'authenticated'
+    });
+    const timeoutPromise = new Promise((_, reject) =>
+      setTimeout(() => reject(new Error('JWKS_TIMEOUT')), 5000)
+    );
+    const { payload } = await Promise.race([verifyPromise, timeoutPromise]);
 
     if (!payload.sub) {
        return { error: errorResponse('UNAUTHORIZED', 'Invalid token payload', 401) };
@@ -101,13 +79,30 @@ export async function verifyAuth(request, env) {
 
     const userId = payload.sub.toLowerCase();
     trackActivity(env, userId);
+    if (env.DB) {
+      const displayName =
+        payload.user_metadata?.full_name ||
+        payload.user_metadata?.name ||
+        (payload.email ? payload.email.split('@')[0] : 'Student');
+      env.DB.prepare(`
+        INSERT INTO students (id, email, name, created_at)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          email = COALESCE(NULLIF(students.email, ''), excluded.email),
+          name = COALESCE(NULLIF(students.name, ''), excluded.name)
+      `)
+        .bind(userId, payload.email || '', displayName, Date.now())
+        .run()
+        .catch(() => {});
+    }
 
     return {
       context: {
         user: {
           id: userId,
           email: payload.email
-        }
+        },
+        userId
       }
     };
   } catch (error) {

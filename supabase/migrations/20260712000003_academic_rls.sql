@@ -30,7 +30,7 @@ BEGIN
     SELECT 1 FROM public.admins WHERE user_id = auth.uid() AND is_active = TRUE
   );
 END;
-$$ LANGUAGE plpgsql SECURITY DEFINER;
+$$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = '';
 
 -- Academic Hierarchy Tables: Public can read active data, only admins can modify
 CREATE POLICY "Public can read active colleges" ON public.colleges FOR SELECT USING (is_active = TRUE);

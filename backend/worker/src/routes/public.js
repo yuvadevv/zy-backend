@@ -1,5 +1,6 @@
 import { errorResponse, successResponse } from '../utils/response.js';
 import { computeDeliveryDetails } from '../services/deliveryScheduleService.js';
+import { getOrSetCache } from '../utils/cache.js';
 
 export async function handleGetContent(request, env) {
   try {
@@ -59,7 +60,9 @@ export async function handleGetPlatformStatus(request, env) {
   try {
     // In D1, settings are stored as JSON in platform_settings
     // We only expose public settings to the student app.
-    const result = await env.DB.prepare('SELECT setting_key, setting_value FROM platform_settings').all();
+    const { value: result } = await getOrSetCache('platform:status', 15000, () =>
+      env.DB.prepare('SELECT setting_key, setting_value FROM platform_settings').all()
+    );
     const settings = result.results.reduce((acc, row) => {
       try {
         acc[row.setting_key] = row.setting_value ? JSON.parse(row.setting_value) : null;
@@ -195,14 +198,13 @@ export async function handleGetAcademicOptions(request, env) {
       }
     };
 
-    const [colleges, branches, academicYears, semesters, sections, blocks, classrooms] = await Promise.all([
+    const [colleges, branches, academicYears, semesters, sections, blocks] = await Promise.all([
       fetchActive('colleges'),
       fetchActive('branches'),
       fetchActive('academic_years'),
       fetchActive('semesters'),
       fetchActive('sections'),
-      fetchActive('blocks'),
-      fetchActive('classrooms')
+      fetchActive('blocks')
     ]);
 
     const mapLabelToName = (arr) => arr.map(item => ({ ...item, name: item.name || item.label }));
@@ -213,8 +215,7 @@ export async function handleGetAcademicOptions(request, env) {
       academicYears: mapLabelToName(academicYears),
       semesters: mapLabelToName(semesters),
       sections: mapLabelToName(sections),
-      blocks: mapLabelToName(blocks),
-      classrooms: mapLabelToName(classrooms)
+      blocks: mapLabelToName(blocks)
     });
   } catch (err) {
     console.error('Error fetching academic options:', err);

@@ -1,5 +1,5 @@
 import { errorResponse, successResponse } from '../utils/response.js';
-import { calculateManualPrice, calculateOrderTotal, calculateOfferDiscount } from '../services/pricingService.js';
+import { calculateManualPrice, calculateOrderTotal, calculateOfferDiscount, resolveFulfilmentPricing, VALID_FULFILMENT_MODES } from '../services/pricingService.js';
 import { calculateEstimatedDelivery } from '../services/deliveryService.js';
 import { verifyStudentAcademicProfile } from '../services/studentService.js';
 
@@ -34,7 +34,36 @@ export async function handlePostOrder(request, env, context) {
     }
 
     const body = await request.json();
-    const { items, deliveryDetails, couponCode } = body;
+    const { items, deliveryDetails, couponCode, fulfilmentMode, deliveryBlock } = body;
+
+    if (fulfilmentMode && !VALID_FULFILMENT_MODES.includes(fulfilmentMode)) {
+      return errorResponse('BAD_REQUEST', 'Invalid fulfilment mode selected', 400);
+    }
+
+    const normalizedBlock = deliveryBlock ? String(deliveryBlock).trim().toUpperCase() : null;
+    if (fulfilmentMode === 'next_day_block' && !['A', 'B', 'C'].includes(normalizedBlock || '')) {
+      return errorResponse('BAD_REQUEST', 'Please select Block A, B, or C for Next-Day Block Delivery', 400);
+    }
+
+    // Server-side vendor routing for 3-mode printing
+    let routedVendorId = null;
+    let pickupLocation = null;
+    if (fulfilmentMode) {
+      const assignedVendor = await env.DB.prepare(
+        `SELECT id, name, status FROM vendors WHERE fulfilment_mode = ? AND status = 'active' LIMIT 1`
+      ).bind(fulfilmentMode).first();
+      if (!assignedVendor) {
+        return errorResponse('VENDOR_UNAVAILABLE', `The selected printing service (${fulfilmentMode}) is currently unavailable.`, 503);
+      }
+      routedVendorId = assignedVendor.id;
+      if (fulfilmentMode === 'quick_print') {
+        pickupLocation = 'Campus Quick Print — Campus Xerox Shop';
+      } else if (fulfilmentMode === 'ravi_xerox') {
+        pickupLocation = 'Ravi Xerox — Beside Campus Vehicle Parking';
+      } else if (fulfilmentMode === 'next_day_block') {
+        pickupLocation = `Block ${normalizedBlock} Collection Point`;
+      }
+    }
 
     if (!items || !Array.isArray(items) || items.length === 0) {
       return errorResponse('BAD_REQUEST', 'Order must contain at least one item', 400);
@@ -251,7 +280,7 @@ export async function handlePostOrder(request, env, context) {
     }
 
     // 4. Final Calculations
-    const deliveryMethod = 'delivery'; // assume delivery for now unless passed in
+    const deliveryMethod = fulfilmentMode === 'next_day_block' ? 'delivery' : (fulfilmentMode ? 'pickup' : 'delivery');
     const orderTotal = calculateOrderTotal(itemSubtotals, deliveryMethod, pricingSettings, couponDiscount, offerDiscount);
     
     // 5. Generate ETA
@@ -262,6 +291,14 @@ export async function handlePostOrder(request, env, context) {
     const paymentAttemptId = `pa_${crypto.randomUUID().replace(/-/g, '')}`;
     const nowMs = Date.now();
     
+    const pricingSnapshot = {
+      fulfilmentMode: fulfilmentMode || null,
+      source: pricingSettings?.source || 'fallback',
+      printRates: pricingSettings?.printRates || null,
+      bindingFees: pricingSettings?.bindingFees || null,
+      orderTotal
+    };
+
     const checkoutPayload = {
       items: validatedItems,
       deliveryDetails,
@@ -271,16 +308,23 @@ export async function handlePostOrder(request, env, context) {
       orderTotal,
       etaMs,
       branchCode,
-      studentId
+      studentId,
+      fulfilmentMode: fulfilmentMode || null,
+      vendorId: routedVendorId,
+      deliveryBlock: normalizedBlock,
+      pickupLocation,
+      pricingSnapshot
     };
 
     // 7. Insert into payment_attempts
     await env.DB.prepare(`
       INSERT INTO payment_attempts (
-        id, user_id, checkout_payload, calculated_amount, currency, status, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, 'INR', 'created', ?, ?)
+        id, user_id, checkout_payload, calculated_amount, currency, status,
+        fulfilment_mode, delivery_block, pickup_location, pricing_snapshot, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, 'INR', 'created', ?, ?, ?, ?, ?, ?)
     `).bind(
-      paymentAttemptId, studentId, JSON.stringify(checkoutPayload), orderTotal.grandTotal, nowMs, nowMs
+      paymentAttemptId, studentId, JSON.stringify(checkoutPayload), orderTotal.grandTotal,
+      fulfilmentMode || null, normalizedBlock, pickupLocation, JSON.stringify(pricingSnapshot), nowMs, nowMs
     ).run();
 
     return successResponse({
@@ -300,15 +344,28 @@ export async function handleGetOrders(request, env, context) {
     const studentId = context.user.id;
     if (!studentId) return errorResponse('UNAUTHORIZED', 'Unauthorized', 401);
 
-    const orders = await env.DB.prepare(`
-      SELECT public_id, status, grand_total, created_at, estimated_delivery, order_type, delivery_snapshot
-      FROM orders
-      WHERE student_id = ? AND status != 'payment_pending'
-      ORDER BY created_at DESC
-    `).bind(studentId).all();
+    let orders;
+    try {
+      orders = await env.DB.prepare(`
+        SELECT public_id, status, grand_total, created_at, estimated_delivery, delivery_type, fulfilment_mode, delivery_block, pickup_location
+        FROM orders
+        WHERE student_id = ? AND status != 'payment_pending'
+        ORDER BY created_at DESC
+      `).bind(studentId).all();
+    } catch (colErr) {
+      // Database without the three-mode printing migration (0014): still show the student's orders
+      if (!/no such column/i.test(String(colErr?.message || colErr))) throw colErr;
+      orders = await env.DB.prepare(`
+        SELECT public_id, status, grand_total, created_at, estimated_delivery, delivery_type
+        FROM orders
+        WHERE student_id = ? AND status != 'payment_pending'
+        ORDER BY created_at DESC
+      `).bind(studentId).all();
+    }
 
     return successResponse({ orders: orders.results });
   } catch (err) {
+    console.error('Get Orders Error:', err?.message || err);
     return errorResponse('SERVER_ERROR', 'Failed to fetch orders', 500);
   }
 }
@@ -333,13 +390,11 @@ export async function handleGetOrder(request, env, context) {
              s.study_year_id as study_year,
              s.section,
              c.name as college,
-             cl.name as classroom_name,
              bl.name as block_name
       FROM orders o
       LEFT JOIN students s ON o.student_id = s.id
       LEFT JOIN branches b ON s.branch_id = b.id
       LEFT JOIN colleges c ON s.college_id = c.id
-      LEFT JOIN classrooms cl ON o.delivery_room = cl.id
       LEFT JOIN blocks bl ON cl.block_id = bl.id
       WHERE o.public_id = ? AND o.student_id = ?
     `).bind(publicId, studentId).first();
@@ -466,3 +521,35 @@ export async function handleFinalOrderConfirm(request, env, context) {
   }
 }
 
+
+export async function handleGetOrderTicket(request, env, context, orderId) {
+  try {
+    const studentId = context.userId;
+    const order = await env.DB.prepare(`
+      SELECT internal_id, public_id, student_id, vendor_id, status, payment_status,
+             fulfilment_mode, delivery_block, pickup_location, grand_total, created_at
+      FROM orders
+      WHERE (internal_id = ? OR public_id = ?) AND student_id = ?
+      LIMIT 1
+    `).bind(orderId, orderId, studentId).first();
+
+    if (!order) {
+      return errorResponse('NOT_FOUND', 'Order not found', 404);
+    }
+
+    const ticket = await env.DB.prepare(`
+      SELECT id, order_id, order_public_id, business_type, vendor_id, manual_code, status, redeemed_at, created_at
+      FROM collection_tickets
+      WHERE order_id = ? AND student_id = ?
+      LIMIT 1
+    `).bind(order.internal_id, studentId).first().catch(() => null);
+
+    return successResponse({
+      order,
+      ticket
+    });
+  } catch (err) {
+    console.error('Get Order Ticket Error:', err);
+    return errorResponse('SERVER_ERROR', 'Failed to fetch order ticket', 500);
+  }
+}

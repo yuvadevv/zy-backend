@@ -16,6 +16,33 @@ export const DEFAULT_PRICING_SETTINGS = {
   platformFeeEnabled: false
 };
 
+export const VALID_FULFILMENT_MODES = ['quick_print', 'next_day_block', 'ravi_xerox'];
+
+/**
+ * Resolve authoritative pricing for a fulfilment mode, falling back to base pricingSettings.
+ */
+export function resolveFulfilmentPricing(fulfilmentMode, basePricingSettings = null, printingPricingModes = null) {
+  const base = basePricingSettings || DEFAULT_PRICING_SETTINGS;
+  const modeConfig = fulfilmentMode && printingPricingModes && printingPricingModes[fulfilmentMode];
+  if (!modeConfig) {
+    return {
+      ...base,
+      printRates: { ...DEFAULT_PRICING_SETTINGS.printRates, ...(base.printRates || {}) },
+      bindingFees: { ...DEFAULT_PRICING_SETTINGS.bindingFees, ...(base.bindingFees || {}) },
+      laminationFee: base.laminationFee || 0,
+      source: 'fallback'
+    };
+  }
+  return {
+    ...base,
+    printRates: { ...DEFAULT_PRICING_SETTINGS.printRates, ...(base.printRates || {}), ...(modeConfig.printRates || {}) },
+    bindingFees: { ...DEFAULT_PRICING_SETTINGS.bindingFees, ...(base.bindingFees || {}), ...(modeConfig.bindingFees || {}) },
+    laminationFee: modeConfig.laminationFee ?? base.laminationFee ?? 0,
+    defaultDeliveryFee: modeConfig.deliveryFee ?? (fulfilmentMode === 'next_day_block' ? (base.defaultDeliveryFee ?? 0) : 0),
+    source: 'mode_specific'
+  };
+}
+
 export function calculateManualPrice(pages, printOptions, pricingSettings = null, priceOverride = null, bindingRules = [], launchPricing = null) {
   const settings = pricingSettings || DEFAULT_PRICING_SETTINGS;
   

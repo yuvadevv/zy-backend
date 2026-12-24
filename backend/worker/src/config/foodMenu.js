@@ -1,5 +1,6 @@
+import { isOpenNow } from './foodHours.js';
 /**
- * BLINTZY Official Food Configuration: RCE MESS & CHOPSTICKS
+ * BLINTZY Official Food Configuration: CHOPSTICKS
  * Authoritative catalogue definitions matching college counters.
  */
 
@@ -19,28 +20,11 @@ export const FOOD_VENDORS = {
     opens_at: '10:00 AM',
     closes_at: '09:00 PM',
     is_accepting_orders: 1
-  },
-  RCE_MESS: {
-    id: 'vendor_college_mess',
-    name: 'RCE MESS',
-    stall_name: 'RCE MESS',
-    counter_location: 'RCE Mess Dining Hall Counter',
-    counterLocation: 'RCE Mess Dining Hall Counter',
-    description: 'Official College Mess serving wholesome traditional South Indian meals, daily specials, and Sunday feasts.',
-    image: '/images/food/rce_mess_cover.webp',
-    status: 'active',
-    onboarding_status: 'approved',
-    phone: '919876543212',
-    upi_id: 'rcemess@sbi',
-    opens_at: '07:30 AM',
-    closes_at: '09:30 PM',
-    is_accepting_orders: 1
   }
 };
 
-// Backwards-compatible aliases for any legacy code referencing CANTEEN_STALL / COLLEGE_MESS
+// Backwards-compatible aliases for any legacy code referencing CANTEEN_STALL
 FOOD_VENDORS.CANTEEN_STALL = FOOD_VENDORS.CHOPSTICKS;
-FOOD_VENDORS.COLLEGE_MESS = FOOD_VENDORS.RCE_MESS;
 
 export const CHOPSTICKS_MENU_ITEMS = [
   // CHICKEN ITEMS
@@ -54,7 +38,7 @@ export const CHOPSTICKS_MENU_ITEMS = [
     category_id: 'biryani',
     categoryId: 'biryani',
     dietary: 'non-veg',
-    image: '/images/food/chicken_dum_biryani.jpg',
+    image: '/images/food/chicken_dum_biryani.webp',
     is_available: 1,
     isAvailable: true,
     stock: 60,
@@ -70,7 +54,7 @@ export const CHOPSTICKS_MENU_ITEMS = [
     category_id: 'biryani',
     categoryId: 'biryani',
     dietary: 'non-veg',
-    image: '/images/food/chicken_fry_biryani.jpg',
+    image: '/images/food/chicken_fry_biryani.webp',
     is_available: 1,
     isAvailable: true,
     stock: 50,
@@ -86,7 +70,7 @@ export const CHOPSTICKS_MENU_ITEMS = [
     category_id: 'fried-rice',
     categoryId: 'fried-rice',
     dietary: 'non-veg',
-    image: '/images/food/chicken_fried_rice.jpg',
+    image: '/images/food/chicken_fried_rice.webp',
     is_available: 1,
     isAvailable: true,
     stock: 50,
@@ -102,7 +86,7 @@ export const CHOPSTICKS_MENU_ITEMS = [
     category_id: 'noodles',
     categoryId: 'noodles',
     dietary: 'non-veg',
-    image: '/images/food/chicken_noodles.jpg',
+    image: '/images/food/chicken_noodles.webp',
     is_available: 1,
     isAvailable: true,
     stock: 50,
@@ -118,7 +102,7 @@ export const CHOPSTICKS_MENU_ITEMS = [
     category_id: 'starters',
     categoryId: 'starters',
     dietary: 'non-veg',
-    image: '/images/food/chicken_manchurian.jpg',
+    image: '/images/food/chicken_manchurian.webp',
     is_available: 1,
     isAvailable: true,
     stock: 40,
@@ -134,7 +118,7 @@ export const CHOPSTICKS_MENU_ITEMS = [
     category_id: 'biryani',
     categoryId: 'biryani',
     dietary: 'non-veg',
-    image: '/images/food/chicken_mughalai_biryani.jpg',
+    image: '/images/food/chicken_mughalai_biryani.webp',
     is_available: 1,
     isAvailable: true,
     stock: 35,
@@ -150,7 +134,7 @@ export const CHOPSTICKS_MENU_ITEMS = [
     category_id: 'starters',
     categoryId: 'starters',
     dietary: 'non-veg',
-    image: '/images/food/chilli_chicken.jpg',
+    image: '/images/food/chilli_chicken.webp',
     is_available: 1,
     isAvailable: true,
     stock: 45,
@@ -166,7 +150,7 @@ export const CHOPSTICKS_MENU_ITEMS = [
     category_id: 'starters',
     categoryId: 'starters',
     dietary: 'non-veg',
-    image: '/images/food/chicken_65.jpg',
+    image: '/images/food/chicken_65.webp',
     is_available: 1,
     isAvailable: true,
     stock: 40,
@@ -182,7 +166,7 @@ export const CHOPSTICKS_MENU_ITEMS = [
     category_id: 'starters',
     categoryId: 'starters',
     dietary: 'non-veg',
-    image: '/images/food/pepper_chicken_dry.jpg',
+    image: '/images/food/pepper_chicken_dry.webp',
     is_available: 1,
     isAvailable: true,
     stock: 40,
@@ -200,7 +184,7 @@ export const CHOPSTICKS_MENU_ITEMS = [
     category_id: 'biryani',
     categoryId: 'biryani',
     dietary: 'veg',
-    image: '/images/food/paneer_biryani.jpg',
+    image: '/images/food/paneer_biryani.webp',
     is_available: 1,
     isAvailable: true,
     stock: 40,
@@ -216,7 +200,7 @@ export const CHOPSTICKS_MENU_ITEMS = [
     category_id: 'biryani',
     categoryId: 'biryani',
     dietary: 'veg',
-    image: '/images/food/mushroom_biryani.jpg',
+    image: '/images/food/mushroom_biryani.webp',
     is_available: 1,
     isAvailable: true,
     stock: 35,
@@ -232,7 +216,7 @@ export const CHOPSTICKS_MENU_ITEMS = [
     category_id: 'fried-rice',
     categoryId: 'fried-rice',
     dietary: 'veg',
-    image: '/images/food/veg_fried_rice.jpg',
+    image: '/images/food/veg_fried_rice.webp',
     is_available: 1,
     isAvailable: true,
     stock: 60,
@@ -248,7 +232,7 @@ export const CHOPSTICKS_MENU_ITEMS = [
     category_id: 'noodles',
     categoryId: 'noodles',
     dietary: 'veg',
-    image: '/images/food/veg_noodles.jpg',
+    image: '/images/food/veg_noodles.webp',
     is_available: 1,
     isAvailable: true,
     stock: 60,
@@ -264,7 +248,7 @@ export const CHOPSTICKS_MENU_ITEMS = [
     category_id: 'starters',
     categoryId: 'starters',
     dietary: 'veg',
-    image: '/images/food/veg_manchurian.jpg',
+    image: '/images/food/veg_manchurian.webp',
     is_available: 1,
     isAvailable: true,
     stock: 50,
@@ -282,7 +266,7 @@ export const CHOPSTICKS_MENU_ITEMS = [
     category_id: 'fried-rice',
     categoryId: 'fried-rice',
     dietary: 'non-veg',
-    image: '/images/food/egg_fried_rice.jpg',
+    image: '/images/food/egg_fried_rice.webp',
     is_available: 1,
     isAvailable: true,
     stock: 50,
@@ -298,7 +282,7 @@ export const CHOPSTICKS_MENU_ITEMS = [
     category_id: 'noodles',
     categoryId: 'noodles',
     dietary: 'non-veg',
-    image: '/images/food/egg_noodles.jpg',
+    image: '/images/food/egg_noodles.webp',
     is_available: 1,
     isAvailable: true,
     stock: 50,
@@ -316,7 +300,7 @@ export const CHOPSTICKS_MENU_ITEMS = [
     category_id: 'biryani',
     categoryId: 'biryani',
     dietary: 'non-veg',
-    image: '/images/food/prawn_biryani.jpg',
+    image: '/images/food/prawn_biryani.webp',
     is_available: 1,
     isAvailable: true,
     stock: 30,
@@ -326,96 +310,28 @@ export const CHOPSTICKS_MENU_ITEMS = [
 
 export const AUTHORITATIVE_FOOD_MENU = CHOPSTICKS_MENU_ITEMS;
 
-export const RCE_MESS_WEEKLY_MENU = [
-  {
-    day: 'Monday',
-    day_of_week: 1,
-    title: 'Monday Traditional Feast',
-    items: ['Pappu Tamata', 'Cabbage 65', 'Rasam', 'Roti Pachadi (Chutney)', 'Perugu Annam', 'Rice'],
-    meal_timings: 'Lunch: 12:30 PM - 2:30 PM | Dinner: 7:30 PM - 9:30 PM',
-    notes: 'Freshly prepared South Indian comforting spread.'
-  },
-  {
-    day: 'Tuesday',
-    day_of_week: 2,
-    title: 'Tuesday Special Curry Day',
-    items: ['Pappu Anapakaya', 'Egg Curry', 'Palak Makhani Curry', 'Roti Pachadi', 'Majjiga Chaaru', 'Rice'],
-    meal_timings: 'Lunch: 12:30 PM - 2:30 PM | Dinner: 7:30 PM - 9:30 PM',
-    notes: 'Egg Curry & Palak Makhani protein balance.'
-  },
-  {
-    day: 'Wednesday',
-    day_of_week: 3,
-    title: 'Wednesday Chicken Delight',
-    items: ['Chicken Curry', 'Rasam', 'Majjiga', 'Chutney', 'Rice'],
-    meal_timings: 'Lunch: 12:30 PM - 2:30 PM | Dinner: 7:30 PM - 9:30 PM',
-    notes: 'Midweek special Andhra Chicken Curry meal.'
-  },
-  {
-    day: 'Thursday',
-    day_of_week: 4,
-    title: 'Thursday Green Leaf & Sambhar',
-    items: ['Akkura Pappu', 'Sambhar', 'Potato Fry', 'Roti Pachadi', 'Curd Rice'],
-    meal_timings: 'Lunch: 12:30 PM - 2:30 PM | Dinner: 7:30 PM - 9:30 PM',
-    notes: 'Nutritious Akkura Pappu with crispy Potato Fry.'
-  },
-  {
-    day: 'Friday',
-    day_of_week: 5,
-    title: 'Friday Gutti Vankaya Special',
-    items: ['Pappu Tamata', 'Gutti Vankaya', 'Rasam', 'Roti Pachadi', 'Curd Rice'],
-    meal_timings: 'Lunch: 12:30 PM - 2:30 PM | Dinner: 7:30 PM - 9:30 PM',
-    notes: 'Stuffed spicy Gutti Vankaya curry with Rasam.'
-  },
-  {
-    day: 'Saturday',
-    day_of_week: 6,
-    title: 'Saturday Royal Mudha Pappu & Avakaya',
-    items: ['Mudha Pappu', 'Avakaya', 'Appadam', 'Ghee', 'Chama Dumpalu Pulusu', 'Curd Rice'],
-    meal_timings: 'Lunch: 12:30 PM - 2:30 PM | Dinner: 7:30 PM - 9:30 PM',
-    notes: 'Authentic Telugu Mudha Pappu, Pure Ghee & spicy Avakaya.'
-  },
-  {
-    day: 'Sunday',
-    day_of_week: 0,
-    title: 'Sunday Weekend Biryani Feast',
-    items: ['Veg Biryani', 'Paneer Curry', 'Raita', 'Chicken Curry (Admin Confirmation)'],
-    meal_timings: 'Lunch: 12:00 PM - 3:00 PM | Dinner: 7:30 PM - 9:30 PM',
-    notes: 'Weekend royal meal. Note: Chicken Curry item flagged for admin confirmation.',
-    admin_flagged: 1
-  },
-  {
-    day: 'Monthly Special',
-    day_of_week: -1,
-    title: "Every Month's Last Sunday Special",
-    items: ['Dum Biryani', 'Katta', 'Raita'],
-    meal_timings: 'Lunch: 12:00 PM - 3:30 PM',
-    notes: 'Grand monthly finale Dum Biryani feast.'
-  }
-];
-
 export const ITEM_IMAGE_MAP = {
-  chopsticks_chk_01: { image: '/images/food/chicken_dum_biryani.jpg' },
-  chopsticks_chk_02: { image: '/images/food/chicken_fry_biryani.jpg' },
-  chopsticks_chk_03: { image: '/images/food/chicken_fried_rice.jpg' },
-  chopsticks_chk_04: { image: '/images/food/chicken_noodles.jpg' },
-  chopsticks_chk_05: { image: '/images/food/chicken_manchurian.jpg' },
-  chopsticks_chk_06: { image: '/images/food/chicken_mughalai_biryani.jpg' },
-  chopsticks_chk_07: { image: '/images/food/chilli_chicken.jpg' },
-  chopsticks_chk_08: { image: '/images/food/chicken_65.jpg' },
-  chopsticks_chk_09: { image: '/images/food/pepper_chicken_dry.jpg' },
-  chopsticks_veg_01: { image: '/images/food/paneer_biryani.jpg' },
-  chopsticks_veg_02: { image: '/images/food/mushroom_biryani.jpg' },
-  chopsticks_veg_03: { image: '/images/food/veg_fried_rice.jpg' },
-  chopsticks_veg_04: { image: '/images/food/veg_noodles.jpg' },
-  chopsticks_veg_05: { image: '/images/food/veg_manchurian.jpg' },
-  chopsticks_egg_01: { image: '/images/food/egg_fried_rice.jpg' },
-  chopsticks_egg_02: { image: '/images/food/egg_noodles.jpg' },
-  chopsticks_sea_01: { image: '/images/food/prawn_biryani.jpg' },
-  biryani: '/images/food/chicken_dum_biryani.jpg',
-  'fried-rice': '/images/food/chicken_fried_rice.jpg',
-  noodles: '/images/food/chicken_noodles.jpg',
-  starters: '/images/food/chicken_65.jpg'
+  chopsticks_chk_01: { image: '/images/food/chicken_dum_biryani.webp' },
+  chopsticks_chk_02: { image: '/images/food/chicken_fry_biryani.webp' },
+  chopsticks_chk_03: { image: '/images/food/chicken_fried_rice.webp' },
+  chopsticks_chk_04: { image: '/images/food/chicken_noodles.webp' },
+  chopsticks_chk_05: { image: '/images/food/chicken_manchurian.webp' },
+  chopsticks_chk_06: { image: '/images/food/chicken_mughalai_biryani.webp' },
+  chopsticks_chk_07: { image: '/images/food/chilli_chicken.webp' },
+  chopsticks_chk_08: { image: '/images/food/chicken_65.webp' },
+  chopsticks_chk_09: { image: '/images/food/pepper_chicken_dry.webp' },
+  chopsticks_veg_01: { image: '/images/food/paneer_biryani.webp' },
+  chopsticks_veg_02: { image: '/images/food/mushroom_biryani.webp' },
+  chopsticks_veg_03: { image: '/images/food/veg_fried_rice.webp' },
+  chopsticks_veg_04: { image: '/images/food/veg_noodles.webp' },
+  chopsticks_veg_05: { image: '/images/food/veg_manchurian.webp' },
+  chopsticks_egg_01: { image: '/images/food/egg_fried_rice.webp' },
+  chopsticks_egg_02: { image: '/images/food/egg_noodles.webp' },
+  chopsticks_sea_01: { image: '/images/food/prawn_biryani.webp' },
+  biryani: '/images/food/chicken_dum_biryani.webp',
+  'fried-rice': '/images/food/chicken_fried_rice.webp',
+  noodles: '/images/food/chicken_noodles.webp',
+  starters: '/images/food/chicken_65.webp'
 };
 
 export function getFoodImageFallback(id, categoryId) {
@@ -474,6 +390,7 @@ export async function validateAndPriceFoodOrder(dbOrItems, rawItemsOrVendorId, r
   }
 
   let resolvedVendorId = vendorIdParam || null;
+  let lastVendorMeta = null;
   let validatedItems = [];
   let subtotal = 0;
 
@@ -494,13 +411,28 @@ export async function validateAndPriceFoodOrder(dbOrItems, rawItemsOrVendorId, r
     if (db) {
       try {
         const row = await db.prepare(`
-          SELECT m.*, v.name as vendor_name, v.counter_location, v.status as vendor_status
+          SELECT m.*, v.id as vendor_row_id, v.name as vendor_name, v.counter_location, v.status as vendor_status,
+                 v.is_accepting_orders as vendor_accepting, v.opening_hours as vendor_hours
           FROM food_menu_items m
           LEFT JOIN food_vendors v ON m.vendor_id = v.id
           WHERE m.id = ?
         `).bind(productId).first();
 
         if (row) {
+          // The item MUST belong to a real, active vendor that is accepting orders.
+          // (Previously a missing vendor fell through as "active" with hard-coded CHOPSTICKS details.)
+          if (!row.vendor_row_id) {
+            return { success: false, error: `Item "${row.name}" is not linked to a vendor and cannot be ordered.` };
+          }
+          if (row.vendor_status !== 'active') {
+            return { success: false, error: `${row.vendor_name || 'This vendor'} is currently unavailable.` };
+          }
+          if (row.vendor_accepting === 0) {
+            return { success: false, error: `${row.vendor_name || 'This vendor'} is not accepting orders right now.` };
+          }
+          if (!isOpenNow(row.vendor_hours)) {
+            return { success: false, error: `${row.vendor_name || 'This counter'} is closed right now (open ${row.vendor_hours}).` };
+          }
           catalogueProduct = {
             id: row.id,
             name: row.name,
@@ -508,18 +440,20 @@ export async function validateAndPriceFoodOrder(dbOrItems, rawItemsOrVendorId, r
             dietary: row.dietary,
             price: row.price,
             stock: row.stock,
-            isAvailable: row.is_available === 1 && (row.vendor_status === 'active' || !row.vendor_status),
+            isAvailable: row.is_available === 1,
             vendorId: row.vendor_id,
-            vendorName: row.vendor_name || 'CHOPSTICKS',
-            counterLocation: row.counter_location || 'Chopsticks Counter (Main Food Court)'
+            vendorName: row.vendor_name,
+            counterLocation: row.counter_location || `${row.vendor_name} Counter`
           };
         }
       } catch (err) {
         console.error('Error fetching menu item from DB:', err);
+        return { success: false, error: 'The menu is temporarily unavailable. Please try again in a moment.' };
       }
     }
 
-    if (!catalogueProduct) {
+    // Static catalogue is ONLY for DB-less unit tests; with a database the DB is the single source of truth
+    if (!catalogueProduct && !db) {
       catalogueProduct = CHOPSTICKS_MENU_ITEMS.find((p) => p.id === productId);
     }
 
@@ -527,6 +461,7 @@ export async function validateAndPriceFoodOrder(dbOrItems, rawItemsOrVendorId, r
       return { success: false, error: `Food product "${productId}" not found in campus menu.` };
     }
 
+    lastVendorMeta = { id: catalogueProduct.vendorId, name: catalogueProduct.vendorName, counterLocation: catalogueProduct.counterLocation };
     if (!resolvedVendorId) {
       resolvedVendorId = catalogueProduct.vendorId;
     } else if (resolvedVendorId !== catalogueProduct.vendorId) {
@@ -560,7 +495,7 @@ export async function validateAndPriceFoodOrder(dbOrItems, rawItemsOrVendorId, r
     });
   }
 
-  const vendorObj = Object.values(FOOD_VENDORS).find((v) => v.id === resolvedVendorId) || FOOD_VENDORS.CHOPSTICKS;
+  const vendorObj = (db && lastVendorMeta) ? lastVendorMeta : (Object.values(FOOD_VENDORS).find((v) => v.id === resolvedVendorId) || FOOD_VENDORS.CHOPSTICKS);
 
   return {
     success: true,
@@ -614,13 +549,28 @@ export async function validateAndPriceFoodMultiOrder(dbOrItems, rawItemsOrNothin
     if (db) {
       try {
         const row = await db.prepare(`
-          SELECT m.*, v.name as vendor_name, v.counter_location, v.status as vendor_status
+          SELECT m.*, v.id as vendor_row_id, v.name as vendor_name, v.counter_location, v.status as vendor_status,
+                 v.is_accepting_orders as vendor_accepting, v.opening_hours as vendor_hours
           FROM food_menu_items m
           LEFT JOIN food_vendors v ON m.vendor_id = v.id
           WHERE m.id = ?
         `).bind(productId).first();
 
         if (row) {
+          // The item MUST belong to a real, active vendor that is accepting orders.
+          // (Previously a missing vendor fell through as "active" with hard-coded CHOPSTICKS details.)
+          if (!row.vendor_row_id) {
+            return { success: false, error: `Item "${row.name}" is not linked to a vendor and cannot be ordered.` };
+          }
+          if (row.vendor_status !== 'active') {
+            return { success: false, error: `${row.vendor_name || 'This vendor'} is currently unavailable.` };
+          }
+          if (row.vendor_accepting === 0) {
+            return { success: false, error: `${row.vendor_name || 'This vendor'} is not accepting orders right now.` };
+          }
+          if (!isOpenNow(row.vendor_hours)) {
+            return { success: false, error: `${row.vendor_name || 'This counter'} is closed right now (open ${row.vendor_hours}).` };
+          }
           catalogueProduct = {
             id: row.id,
             name: row.name,
@@ -628,18 +578,20 @@ export async function validateAndPriceFoodMultiOrder(dbOrItems, rawItemsOrNothin
             dietary: row.dietary,
             price: row.price,
             stock: row.stock,
-            isAvailable: row.is_available === 1 && (row.vendor_status === 'active' || !row.vendor_status),
+            isAvailable: row.is_available === 1,
             vendorId: row.vendor_id,
-            vendorName: row.vendor_name || 'CHOPSTICKS',
-            counterLocation: row.counter_location || 'Chopsticks Counter (Main Food Court)'
+            vendorName: row.vendor_name,
+            counterLocation: row.counter_location || `${row.vendor_name} Counter`
           };
         }
       } catch (err) {
         console.error('Error fetching menu item from DB in multi-order:', err);
+        return { success: false, error: 'The menu is temporarily unavailable. Please try again in a moment.' };
       }
     }
 
-    if (!catalogueProduct) {
+    // Static catalogue is ONLY for DB-less unit tests; with a database the DB is the single source of truth
+    if (!catalogueProduct && !db) {
       catalogueProduct = CHOPSTICKS_MENU_ITEMS.find((p) => p.id === productId);
     }
 
@@ -674,11 +626,15 @@ export async function validateAndPriceFoodMultiOrder(dbOrItems, rawItemsOrNothin
 
     const vId = catalogueProduct.vendorId;
     if (!vendorGroupsMap.has(vId)) {
-      const vendorObj = Object.values(FOOD_VENDORS).find((v) => v.id === vId) || {
+      const vendorObj = db ? {
         id: vId,
         name: catalogueProduct.vendorName,
         counterLocation: catalogueProduct.counterLocation,
-      };
+      } : (Object.values(FOOD_VENDORS).find((v) => v.id === vId) || {
+        id: vId,
+        name: catalogueProduct.vendorName,
+        counterLocation: catalogueProduct.counterLocation,
+      });
 
       vendorGroupsMap.set(vId, {
         vendorId: vId,

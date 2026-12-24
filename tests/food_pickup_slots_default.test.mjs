@@ -1,0 +1,20 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { DatabaseSync } from 'node:sqlite';
+import { listSlotOptions, resolvePickupSelection, istTimeToday } from '../backend/worker/src/services/foodPickupSlots.js';
+const raw = new DatabaseSync(':memory:');
+const mk = (sql, p = []) => ({ bind: (...a) => mk(sql, a), first: async () => raw.prepare(sql).get(...p) ?? null, all: async () => ({ results: raw.prepare(sql).all(...p) }), run: async () => { const r = raw.prepare(sql).run(...p); return { meta: { changes: Number(r.changes) } }; } });
+const db = { prepare: (sql) => mk(sql) };
+raw.exec(`CREATE TABLE food_orders (id TEXT PRIMARY KEY, vendor_id TEXT, order_status TEXT, created_at INTEGER)`);
+const now = istTimeToday(Date.now(), '12:00');
+test('default half-hour slots until 5 PM when none are defined', async () => {
+  const o = await listSlotOptions(db, { vendorIds: ['vB'], now });
+  assert.equal(o.slots[0].label, '12:30 PM – 1:00 PM');
+  assert.equal(o.slots.at(-1).label, '4:30 PM – 5:00 PM');
+  const r = await resolvePickupSelection(db, { type: 'slot', slotId: o.slots[0].id }, { vendorIds: ['vB'], now });
+  assert.equal(r.label, '12:30 PM – 1:00 PM');
+  raw.prepare(`INSERT INTO food_pickup_slots (id,vendor_id,start_time,end_time,capacity,is_active,created_at,updated_at) VALUES ('x',NULL,'15:00','15:30',NULL,1,1,1)`).run();
+  const o2 = await listSlotOptions(db, { vendorIds: ['vB'], now });
+  assert.deepEqual(o2.slots.map((s) => s.id), ['x']);
+  assert.equal((await resolvePickupSelection(db, { type: 'slot', slotId: 'auto_1230' }, { vendorIds: ['vB'], now })).code, 'SLOT_UNAVAILABLE');
+});

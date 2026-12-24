@@ -447,7 +447,7 @@ export async function handleAdminPatchPaymentGateway(request, env, context) {
        setting_value = excluded.setting_value, 
        updated_by = excluded.updated_by, 
        updated_at = excluded.updated_at`
-    ).bind(JSON.stringify(nextConfig), context.user.id, Date.now()).run();
+    ).bind(JSON.stringify(nextConfig), context.admin?.id || 'admin', Date.now()).run();
     
     // Log audit
     await env.DB.prepare(
@@ -455,7 +455,7 @@ export async function handleAdminPatchPaymentGateway(request, env, context) {
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).bind(
       `log_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
-      context.user.id,
+      context.admin?.id || 'admin',
       context.user.role || "ADMIN",
       "updated",
       "payment_gateway",
@@ -734,3 +734,54 @@ export async function handleAdminPatchOversizedRequestStatus(request, env, conte
     return errorResponse('SERVER_ERROR', err.message, 500);
   }
 }
+
+export async function handleAdminGetCollections(request, env) {
+  try {
+    const url = new URL(request.url);
+    const search = (url.searchParams.get('search') || '').trim();
+    const businessType = (url.searchParams.get('business_type') || '').trim();
+    const status = (url.searchParams.get('status') || '').trim();
+
+    let ticketWhere = '1=1';
+    const ticketParams = [];
+    if (businessType) {
+      ticketWhere += ' AND business_type = ?';
+      ticketParams.push(businessType);
+    }
+    if (status) {
+      ticketWhere += ' AND status = ?';
+      ticketParams.push(status);
+    }
+    if (search) {
+      ticketWhere += ' AND (order_public_id LIKE ? OR manual_code LIKE ? OR vendor_id LIKE ?)';
+      ticketParams.push(`%${search}%`, `%${search}%`, `%${search}%`);
+    }
+
+    const tickets = await env.DB.prepare(`
+      SELECT id, order_id, order_public_id, business_type, vendor_id, student_id,
+             manual_code, status, redeemed_at, redeemed_by_vendor_id, redeemed_by_staff_id,
+             verification_method, created_at
+      FROM collection_tickets
+      WHERE ${ticketWhere}
+      ORDER BY created_at DESC
+      LIMIT 100
+    `).bind(...ticketParams).all().catch(() => ({ results: [] }));
+
+    const auditLogs = await env.DB.prepare(`
+      SELECT id, ticket_id, order_id, business_type, vendor_id, staff_id,
+             result, reason, verification_method, created_at
+      FROM collection_audit_logs
+      ORDER BY created_at DESC
+      LIMIT 100
+    `).all().catch(() => ({ results: [] }));
+
+    return successResponse({
+      tickets: tickets.results || [],
+      auditLogs: auditLogs.results || []
+    });
+  } catch (err) {
+    console.error('Admin Get Collections Error:', err);
+    return errorResponse('SERVER_ERROR', 'Failed to fetch collection records', 500);
+  }
+}
+

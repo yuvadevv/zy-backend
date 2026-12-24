@@ -12,7 +12,7 @@ export function createRemoteD1({
   const endpoint = `https://api.cloudflare.com/client/v4/accounts/${accountId}/d1/database/${databaseId}/query`;
 
   async function executeQuery(sql, params = [], retries = 2) {
-    console.log(`[D1_QUERY] ${sql} | Params: ${JSON.stringify(params)}`);
+    if (process.env.D1_DEBUG === '1') console.log(`[D1_QUERY] ${sql}`);
     for (let attempt = 0; attempt <= retries; attempt++) {
       try {
         const res = await fetch(endpoint, {
@@ -43,6 +43,35 @@ export function createRemoteD1({
                              err.message?.includes('Timeout');
         if (attempt < retries && isNetworkErr) {
           console.warn(`[D1_RETRY] Retrying D1 query after network error (${attempt + 1}/${retries}): ${err.message}`);
+          await new Promise(r => setTimeout(r, 500 * (attempt + 1)));
+          continue;
+        }
+        throw err;
+      }
+    }
+  }
+
+  async function executeBatch(batch, retries = 2) {
+    for (let attempt = 0; attempt <= retries; attempt++) {
+      try {
+        const res = await fetch(endpoint, {
+          method: 'POST',
+          headers: { 'Authorization': `Bearer ${apiToken}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ batch })
+        });
+        const data = await res.json();
+        if (!res.ok || !data.success) {
+          throw new Error(`D1_ERROR: ${data.errors?.[0]?.message || `D1 batch failed with status ${res.status}`}`);
+        }
+        if (!Array.isArray(data.result) || data.result.length !== batch.length) {
+          throw new Error('D1_ERROR: unexpected batch response shape');
+        }
+        return data.result;
+      } catch (err) {
+        const transient = err.code === 'ECONNRESET' || err.cause?.code === 'ECONNRESET' ||
+          err.cause?.code === 'UND_ERR_CONNECT_TIMEOUT' || err.message?.includes('fetch failed');
+        // Only retry when the request never reached D1 (connection-level failure) — safe for a transaction.
+        if (attempt < retries && transient) {
           await new Promise(r => setTimeout(r, 500 * (attempt + 1)));
           continue;
         }
@@ -98,12 +127,12 @@ export function createRemoteD1({
       return new PreparedStatement(sql);
     },
 
+    // Atomic: all statements are sent in ONE request using D1's `batch` payload, which Cloudflare
+    // executes as a single transaction (all succeed or none are applied).
     async batch(statements) {
-      const results = [];
-      for (const s of statements) {
-        results.push(await executeQuery(s.queryStr, s.params));
-      }
-      return results.map(r => ({
+      if (!statements || statements.length === 0) return [];
+      const out = await executeBatch(statements.map((st) => ({ sql: st.queryStr, params: st.params })));
+      return out.map((r) => ({
         results: r?.results || [],
         success: r?.success ?? true,
         meta: r?.meta || {}

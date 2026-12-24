@@ -1,0 +1,28 @@
+name = "blintzy-backend-staging-worker"
+main = "backend/worker/src/index.js"
+compatibility_date = "2024-11-01"
+compatibility_flags = ["nodejs_compat"]
+
+[env.staging]
+name = "blintzy-backend-staging-worker"
+workers_dev = true
+
+[env.staging.vars]
+BLINTZY_ENV = "staging"
+
+[[env.staging.d1_databases]]
+binding = "DB"
+database_name = "blintzy-staging"
+database_id = "43ac468d-4f6f-4399-9871-598a9608833b"
+
+[[env.staging.r2_buckets]]
+binding = "DOCUMENTS"
+bucket_name = "blintzy-documents-staging"
+
+[[env.staging.r2_buckets]]
+binding = "CUSTOM_UPLOADS"
+bucket_name = "blintzy-uploads-staging"
+
+[[env.staging.r2_buckets]]
+binding = "PUBLIC_MEDIA"
+bucket_name = "blintzy-public-media-staging"

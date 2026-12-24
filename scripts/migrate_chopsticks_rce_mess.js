@@ -24,7 +24,7 @@ const CHOPSTICKS_PRODUCTS = [
     price: 150,
     category_id: 'biryani',
     dietary: 'non-veg',
-    image: '/images/food/chicken_dum_biryani.jpg',
+    image: '/images/food/chicken_dum_biryani.webp',
     is_available: 1,
     stock: 60,
     meal_type: 'all_day'
@@ -37,7 +37,7 @@ const CHOPSTICKS_PRODUCTS = [
     price: 150,
     category_id: 'biryani',
     dietary: 'non-veg',
-    image: '/images/food/chicken_fry_biryani.jpg',
+    image: '/images/food/chicken_fry_biryani.webp',
     is_available: 1,
     stock: 50,
     meal_type: 'all_day'
@@ -50,7 +50,7 @@ const CHOPSTICKS_PRODUCTS = [
     price: 100,
     category_id: 'fried-rice',
     dietary: 'non-veg',
-    image: '/images/food/chicken_fried_rice.jpg',
+    image: '/images/food/chicken_fried_rice.webp',
     is_available: 1,
     stock: 60,
     meal_type: 'all_day'
@@ -63,7 +63,7 @@ const CHOPSTICKS_PRODUCTS = [
     price: 100,
     category_id: 'noodles',
     dietary: 'non-veg',
-    image: '/images/food/chicken_noodles.jpg',
+    image: '/images/food/chicken_noodles.webp',
     is_available: 1,
     stock: 60,
     meal_type: 'all_day'
@@ -76,7 +76,7 @@ const CHOPSTICKS_PRODUCTS = [
     price: 130,
     category_id: 'starters',
     dietary: 'non-veg',
-    image: '/images/food/chicken_manchurian.jpg',
+    image: '/images/food/chicken_manchurian.webp',
     is_available: 1,
     stock: 45,
     meal_type: 'all_day'
@@ -89,7 +89,7 @@ const CHOPSTICKS_PRODUCTS = [
     price: 180,
     category_id: 'biryani',
     dietary: 'non-veg',
-    image: '/images/food/chicken_mughalai_biryani.jpg',
+    image: '/images/food/chicken_mughalai_biryani.webp',
     is_available: 1,
     stock: 40,
     meal_type: 'all_day'
@@ -102,7 +102,7 @@ const CHOPSTICKS_PRODUCTS = [
     price: 150,
     category_id: 'starters',
     dietary: 'non-veg',
-    image: '/images/food/chilli_chicken.jpg',
+    image: '/images/food/chilli_chicken.webp',
     is_available: 1,
     stock: 50,
     meal_type: 'all_day'
@@ -115,7 +115,7 @@ const CHOPSTICKS_PRODUCTS = [
     price: 160,
     category_id: 'starters',
     dietary: 'non-veg',
-    image: '/images/food/chicken_65.jpg',
+    image: '/images/food/chicken_65.webp',
     is_available: 1,
     stock: 50,
     meal_type: 'all_day'
@@ -128,7 +128,7 @@ const CHOPSTICKS_PRODUCTS = [
     price: 150,
     category_id: 'starters',
     dietary: 'non-veg',
-    image: '/images/food/pepper_chicken_dry.jpg',
+    image: '/images/food/pepper_chicken_dry.webp',
     is_available: 1,
     stock: 45,
     meal_type: 'all_day'
@@ -143,7 +143,7 @@ const CHOPSTICKS_PRODUCTS = [
     price: 160,
     category_id: 'biryani',
     dietary: 'veg',
-    image: '/images/food/paneer_biryani.jpg',
+    image: '/images/food/paneer_biryani.webp',
     is_available: 1,
     stock: 40,
     meal_type: 'all_day'
@@ -156,7 +156,7 @@ const CHOPSTICKS_PRODUCTS = [
     price: 160,
     category_id: 'biryani',
     dietary: 'veg',
-    image: '/images/food/mushroom_biryani.jpg',
+    image: '/images/food/mushroom_biryani.webp',
     is_available: 1,
     stock: 40,
     meal_type: 'all_day'
@@ -169,7 +169,7 @@ const CHOPSTICKS_PRODUCTS = [
     price: 70,
     category_id: 'fried-rice',
     dietary: 'veg',
-    image: '/images/food/veg_fried_rice.jpg',
+    image: '/images/food/veg_fried_rice.webp',
     is_available: 1,
     stock: 60,
     meal_type: 'all_day'
@@ -182,7 +182,7 @@ const CHOPSTICKS_PRODUCTS = [
     price: 70,
     category_id: 'noodles',
     dietary: 'veg',
-    image: '/images/food/veg_noodles.jpg',
+    image: '/images/food/veg_noodles.webp',
     is_available: 1,
     stock: 60,
     meal_type: 'all_day'
@@ -195,7 +195,7 @@ const CHOPSTICKS_PRODUCTS = [
     price: 90,
     category_id: 'starters',
     dietary: 'veg',
-    image: '/images/food/veg_manchurian.jpg',
+    image: '/images/food/veg_manchurian.webp',
     is_available: 1,
     stock: 50,
     meal_type: 'all_day'
@@ -210,7 +210,7 @@ const CHOPSTICKS_PRODUCTS = [
     price: 90,
     category_id: 'fried-rice',
     dietary: 'egg',
-    image: '/images/food/egg_fried_rice.jpg',
+    image: '/images/food/egg_fried_rice.webp',
     is_available: 1,
     stock: 50,
     meal_type: 'all_day'
@@ -223,7 +223,7 @@ const CHOPSTICKS_PRODUCTS = [
     price: 90,
     category_id: 'noodles',
     dietary: 'egg',
-    image: '/images/food/egg_noodles.jpg',
+    image: '/images/food/egg_noodles.webp',
     is_available: 1,
     stock: 50,
     meal_type: 'all_day'
@@ -238,7 +238,7 @@ const CHOPSTICKS_PRODUCTS = [
     price: 180,
     category_id: 'biryani',
     dietary: 'non-veg',
-    image: '/images/food/prawn_biryani.jpg',
+    image: '/images/food/prawn_biryani.webp',
     is_available: 1,
     stock: 35,
     meal_type: 'all_day'
@@ -383,7 +383,7 @@ const RCE_MESS_WEEKLY_MENU = [
       'Katta',
       'Raita'
     ]),
-    image: '/images/food/chicken_dum_biryani.jpg',
+    image: '/images/food/chicken_dum_biryani.webp',
     notes: "Special Grand Feast served exclusively on the last Sunday of each calendar month. Authentic Dum Biryani served with traditional sour-spicy Katta (gravy) and creamy Raita.",
     meal_timings: 'Lunch Special: 12:30 PM - 3:00 PM',
     sort_order: 8,

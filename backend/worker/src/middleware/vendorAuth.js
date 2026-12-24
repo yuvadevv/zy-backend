@@ -45,7 +45,7 @@ export async function verifyVendorAuth(request, env) {
   let vendorRecord;
   try {
     vendorRecord = await env.DB.prepare(`
-      SELECT id, status 
+      SELECT id, status, supabase_user_id, vendor_type, fulfilment_mode
       FROM vendors 
       WHERE supabase_user_id = ? OR email = ? -- fallback just in case email was used during early dev
     `).bind(supabaseUserId, payload.email).first();
@@ -67,5 +67,16 @@ export async function verifyVendorAuth(request, env) {
     }
   }
 
-  return { context: { vendor: { id: vendorRecord.id, supabase_user_id: supabaseUserId, email: payload.email } } };
+  return {
+    context: {
+      vendorId: vendorRecord.id,
+      vendor: {
+        id: vendorRecord.id,
+        supabase_user_id: supabaseUserId,
+        email: payload.email,
+        vendor_type: vendorRecord.vendor_type || 'printing',
+        fulfilment_mode: vendorRecord.fulfilment_mode || null
+      }
+    }
+  };
 }

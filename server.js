@@ -4,9 +4,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-// Load .env file automatically
+import { resolveAllowedOrigin } from './backend/worker/src/config/cors.js';
+import { resolveRuntimeEnv, getEnvFileName, validateStagingEnv, validateStagingManifest } from './backend/worker/src/config/envGuard.js';
+
+// Load .env.staging (for staging) or .env (for dev/prod) automatically
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const envPath = path.join(__dirname, '.env');
+const runtimeEnv = resolveRuntimeEnv(process.env);
+const envPath = path.join(__dirname, getEnvFileName(runtimeEnv));
 if (fs.existsSync(envPath)) {
   try {
     if (typeof process.loadEnvFile === 'function') {
@@ -32,6 +36,18 @@ import worker from './backend/worker/src/index.js';
 import { createRemoteD1 } from './backend/worker/src/adapters/remoteD1.js';
 import { createRemoteR2 } from './backend/worker/src/adapters/remoteR2.js';
 
+if (runtimeEnv === 'staging') {
+  validateStagingEnv(process.env);
+  const manifestPath = process.env.STAGING_MANIFEST_PATH
+    ? path.resolve(__dirname, process.env.STAGING_MANIFEST_PATH)
+    : path.join(__dirname, 'staging.manifest.json');
+  if (!fs.existsSync(manifestPath)) {
+    throw new Error(`Staging startup aborted: staging resource manifest not found at ${manifestPath}`);
+  }
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+  validateStagingManifest(process.env, manifest);
+}
+
 const PORT = process.env.PORT || 8500;
 
 const env = {
@@ -40,15 +56,15 @@ const env = {
     databaseId: process.env.CLOUDFLARE_DATABASE_ID,
     apiToken: process.env.CLOUDFLARE_D1_API_TOKEN
   }),
-  DOCUMENTS: createRemoteR2(process.env.R2_DOCUMENTS_BUCKET || 'blintzy-documents-dev', {
+  DOCUMENTS: createRemoteR2(runtimeEnv === 'staging' ? process.env.R2_DOCUMENTS_BUCKET : (process.env.R2_DOCUMENTS_BUCKET || 'blintzy-documents-dev'), {
     accountId: process.env.CLOUDFLARE_ACCOUNT_ID,
     apiToken: process.env.CLOUDFLARE_R2_API_TOKEN
   }),
-  CUSTOM_UPLOADS: createRemoteR2(process.env.R2_BUCKET_NAME_CUSTOM_UPLOADS || 'blintzy-documents-dev', {
+  CUSTOM_UPLOADS: createRemoteR2(runtimeEnv === 'staging' ? process.env.R2_BUCKET_NAME_CUSTOM_UPLOADS : (process.env.R2_BUCKET_NAME_CUSTOM_UPLOADS || 'blintzy-documents-dev'), {
     accountId: process.env.CLOUDFLARE_ACCOUNT_ID,
     apiToken: process.env.CLOUDFLARE_R2_API_TOKEN
   }),
-  PUBLIC_MEDIA: createRemoteR2(process.env.R2_PUBLIC_MEDIA_BUCKET || 'blintzy-public-media-preview', {
+  PUBLIC_MEDIA: createRemoteR2(runtimeEnv === 'staging' ? process.env.R2_PUBLIC_MEDIA_BUCKET : (process.env.R2_PUBLIC_MEDIA_BUCKET || 'blintzy-public-media-preview'), {
     accountId: process.env.CLOUDFLARE_ACCOUNT_ID,
     apiToken: process.env.CLOUDFLARE_R2_API_TOKEN
   }),
@@ -62,7 +78,9 @@ const env = {
   RAZORPAY_KEY_SECRET: process.env.RAZORPAY_KEY_SECRET,
   RAZORPAY_WEBHOOK_SECRET: process.env.RAZORPAY_WEBHOOK_SECRET,
   PAYMENT_MODE: process.env.PAYMENT_MODE || 'razorpay',
-  ENVIRONMENT: process.env.ENVIRONMENT || 'development',
+  CRON_SECRET: process.env.CRON_SECRET,
+  // Fail-closed: on Vercel default to production so dev auth/mock-payment bypasses can never be active by accident
+  ENVIRONMENT: process.env.ENVIRONMENT || (process.env.VERCEL === '1' ? 'production' : 'development'),
   FIREBASE_PROJECT_ID: process.env.FIREBASE_PROJECT_ID,
   FIREBASE_CLIENT_EMAIL: process.env.FIREBASE_CLIENT_EMAIL,
   FIREBASE_PRIVATE_KEY: process.env.FIREBASE_PRIVATE_KEY,
@@ -70,8 +88,11 @@ const env = {
 };
 
 const server = http.createServer(async (req, res) => {
-  const origin = req.headers.origin || '*';
-  res.setHeader('Access-Control-Allow-Origin', origin);
+  const allowedOrigin = resolveAllowedOrigin(req.headers.origin, process.env);
+  if (allowedOrigin) {
+    res.setHeader('Access-Control-Allow-Origin', allowedOrigin);
+    res.setHeader('Vary', 'Origin');
+  }
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With, Cookie');
   res.setHeader('Access-Control-Allow-Credentials', 'true');
@@ -136,7 +157,7 @@ const server = http.createServer(async (req, res) => {
     console.error('Server error:', err);
     res.statusCode = 500;
     res.setHeader('Content-Type', 'application/json');
-    res.end(JSON.stringify({ error: err.message || 'Internal Server Error' }));
+    res.end(JSON.stringify({ error: env.ENVIRONMENT === 'development' ? (err.message || 'Internal Server Error') : 'Internal Server Error' }));
   }
 });
 

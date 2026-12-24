@@ -123,18 +123,20 @@ export async function sendUnifiedNotification(env, {
 }
 
 export async function getUnifiedNotifications(db, { studentId, page = 1, limit = 25, filter = 'all', category = 'all' }) {
+  await ensureReadsTable(db);
   const offset = (page - 1) * limit;
 
   let baseQuery = `
     FROM notifications n
     LEFT JOIN notification_recipients nr ON nr.notification_id = n.id AND nr.user_id = ?
+    LEFT JOIN notification_reads nrd ON nrd.notification_id = n.id AND nrd.user_id = ?
     WHERE (nr.user_id = ? OR n.student_id = ? OR (n.audience_type = 'broadcast' AND n.status = 'sent'))
   `;
-  const countParams = [studentId, studentId, studentId];
-  const queryParams = [studentId, studentId, studentId];
+  const countParams = [studentId, studentId, studentId, studentId];
+  const queryParams = [studentId, studentId, studentId, studentId];
 
   if (filter === 'unread') {
-    baseQuery += ` AND (COALESCE(nr.read_at, n.read_at) IS NULL)`;
+    baseQuery += ` AND (COALESCE(nr.read_at, nrd.read_at, n.read_at) IS NULL)`;
   }
   if (category !== 'all') {
     baseQuery += ` AND (n.category = ? OR n.type = ?)`;
@@ -156,7 +158,7 @@ export async function getUnifiedNotifications(db, { studentId, page = 1, limit =
       n.action_label,
       n.action_url,
       n.related_order_id,
-      COALESCE(nr.read_at, n.read_at) as read_at,
+      COALESCE(nr.read_at, nrd.read_at, n.read_at) as read_at,
       COALESCE(nr.created_at, n.created_at) as created_at
     ${baseQuery}
     GROUP BY n.id
@@ -178,13 +180,15 @@ export async function getUnifiedNotifications(db, { studentId, page = 1, limit =
 
 export async function getUnreadNotificationCount(db, studentId) {
   try {
+    await ensureReadsTable(db);
     const result = await db.prepare(`
       SELECT COUNT(DISTINCT n.id) as count
       FROM notifications n
       LEFT JOIN notification_recipients nr ON nr.notification_id = n.id AND nr.user_id = ?
+    LEFT JOIN notification_reads nrd ON nrd.notification_id = n.id AND nrd.user_id = ?
       WHERE (nr.user_id = ? OR n.student_id = ? OR (n.audience_type = 'broadcast' AND n.status = 'sent'))
-        AND (COALESCE(nr.read_at, n.read_at) IS NULL)
-    `).bind(studentId, studentId, studentId).first();
+        AND (COALESCE(nr.read_at, nrd.read_at, n.read_at) IS NULL)
+    `).bind(studentId, studentId, studentId, studentId).first();
 
     return result ? (result.count || 0) : 0;
   } catch (err) {
@@ -193,8 +197,28 @@ export async function getUnreadNotificationCount(db, studentId) {
   }
 }
 
+// Read-state that does not depend on a students row (notification_recipients has a FK to students,
+// so users who have not completed their profile yet could never persist a read).
+let readsTableReady = false;
+async function ensureReadsTable(db) {
+  if (readsTableReady) return;
+  await db.prepare(`CREATE TABLE IF NOT EXISTS notification_reads (
+    notification_id TEXT NOT NULL, user_id TEXT NOT NULL, read_at INTEGER NOT NULL,
+    PRIMARY KEY (notification_id, user_id)
+  )`).run();
+  readsTableReady = true;
+}
+
+async function recordRead(db, userId, notificationId, now) {
+  await ensureReadsTable(db);
+  await db.prepare(`INSERT INTO notification_reads (notification_id, user_id, read_at) VALUES (?, ?, ?)
+    ON CONFLICT(notification_id, user_id) DO UPDATE SET read_at = excluded.read_at`)
+    .bind(notificationId, userId, now).run();
+}
+
 export async function markNotificationRead(db, { studentId, notificationId }) {
   const now = Date.now();
+  await recordRead(db, studentId, notificationId, now);
   try {
     await db.prepare(`
       INSERT INTO notification_recipients (
@@ -203,11 +227,22 @@ export async function markNotificationRead(db, { studentId, notificationId }) {
       ON CONFLICT(notification_id, user_id) DO UPDATE SET read_at = excluded.read_at, updated_at = excluded.updated_at
     `).bind(`nr_${crypto.randomUUID().replace(/-/g, '')}`, notificationId, studentId, now, now, now, now).run();
   } catch (nrErr) {
-    // If table doesn't support UPSERT, fallback to standard update
-    await db.prepare(`
-      UPDATE notification_recipients SET read_at = ?, updated_at = ?
-      WHERE notification_id = ? AND user_id = ? AND read_at IS NULL
-    `).bind(now, now, notificationId, studentId).run();
+    // If table doesn't support UPSERT, fallback to check-then-update-or-insert
+    const existing = await db.prepare(`
+      SELECT id FROM notification_recipients WHERE notification_id = ? AND user_id = ? LIMIT 1
+    `).bind(notificationId, studentId).first().catch(() => null);
+    if (existing?.id) {
+      await db.prepare(`
+        UPDATE notification_recipients SET read_at = ?, updated_at = ?
+        WHERE id = ?
+      `).bind(now, now, existing.id).run();
+    } else {
+      await db.prepare(`
+        INSERT INTO notification_recipients (
+          id, notification_id, user_id, delivery_status, delivered_at, read_at, created_at, updated_at
+        ) VALUES (?, ?, ?, 'delivered', ?, ?, ?, ?)
+      `).bind(`nr_${crypto.randomUUID().replace(/-/g, '')}`, notificationId, studentId, now, now, now, now).run().catch(() => {});
+    }
   }
 
   await db.prepare(`
@@ -220,16 +255,19 @@ export async function markNotificationRead(db, { studentId, notificationId }) {
 
 export async function markAllNotificationsRead(db, studentId) {
   const now = Date.now();
+  await ensureReadsTable(db);
   try {
     const unreadNotifs = await db.prepare(`
       SELECT n.id 
       FROM notifications n
       LEFT JOIN notification_recipients nr ON nr.notification_id = n.id AND nr.user_id = ?
+    LEFT JOIN notification_reads nrd ON nrd.notification_id = n.id AND nrd.user_id = ?
       WHERE (nr.user_id = ? OR n.student_id = ? OR (n.audience_type = 'broadcast' AND n.status = 'sent'))
-        AND (COALESCE(nr.read_at, n.read_at) IS NULL)
-    `).bind(studentId, studentId, studentId).all();
+        AND (COALESCE(nr.read_at, nrd.read_at, n.read_at) IS NULL)
+    `).bind(studentId, studentId, studentId, studentId).all();
 
     for (const notif of (unreadNotifs.results || [])) {
+      await recordRead(db, studentId, notif.id, now);
       try {
         await db.prepare(`
           INSERT INTO notification_recipients (
@@ -238,10 +276,21 @@ export async function markAllNotificationsRead(db, studentId) {
           ON CONFLICT(notification_id, user_id) DO UPDATE SET read_at = excluded.read_at, updated_at = excluded.updated_at
         `).bind(`nr_${crypto.randomUUID().replace(/-/g, '')}`, notif.id, studentId, now, now, now, now).run();
       } catch (nrSingleErr) {
-        await db.prepare(`
-          UPDATE notification_recipients SET read_at = ?, updated_at = ?
-          WHERE notification_id = ? AND user_id = ?
-        `).bind(now, now, notif.id, studentId).run().catch(() => {});
+        const existing = await db.prepare(`
+          SELECT id FROM notification_recipients WHERE notification_id = ? AND user_id = ? LIMIT 1
+        `).bind(notif.id, studentId).first().catch(() => null);
+        if (existing?.id) {
+          await db.prepare(`
+            UPDATE notification_recipients SET read_at = ?, updated_at = ?
+            WHERE id = ?
+          `).bind(now, now, existing.id).run().catch(() => {});
+        } else {
+          await db.prepare(`
+            INSERT INTO notification_recipients (
+              id, notification_id, user_id, delivery_status, delivered_at, read_at, created_at, updated_at
+            ) VALUES (?, ?, ?, 'delivered', ?, ?, ?, ?)
+          `).bind(`nr_${crypto.randomUUID().replace(/-/g, '')}`, notif.id, studentId, now, now, now, now).run().catch(() => {});
+        }
       }
     }
   } catch (bulkErr) {

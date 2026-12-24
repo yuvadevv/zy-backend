@@ -23,6 +23,16 @@ referralsRouter.get('/me', async (request, env, context) => {
   }
 
   try {
+    // Referral codes are keyed to a students row; accounts that have not completed their profile have none yet.
+    const hasStudent = await env.DB.prepare('SELECT id FROM students WHERE id = ?').bind(studentId).first();
+    if (!hasStudent) {
+      return successResponse({
+        referral_code: null,
+        referral_link: null,
+        stats: { total_attributed: 0, pending_qualification: 0, qualified_referrals: 0 },
+        profile_incomplete: true
+      }, 200);
+    }
     const origin = request.headers.get('Origin') || 'https://blintzy.com';
     const details = await getStudentReferralDetails(env.DB, studentId, origin);
     return successResponse(details, 200);

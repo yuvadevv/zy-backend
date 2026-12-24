@@ -1,9 +1,11 @@
+import { settleFoodPayment } from '../services/foodPaymentService.js';
 import { errorResponse, successResponse } from '../utils/response.js';
 import { createPayment, getPaymentByOrderId, verifyDevelopmentPayment, markPaymentPaid } from '../services/paymentService.js';
 import { PaymentProvider } from '../services/paymentProvider.js';
 import { sendTransactionalPushToStudent } from './pushNotifications.js';
 import { sendUnifiedNotification } from '../services/notificationService.js';
 import { getDeliveryScheduleConfig, createOrderDeliverySnapshot } from '../services/deliveryScheduleService.js';
+import { issueCollectionTicket } from '../services/ticketService.js';
 
 export async function handleCreatePayment(request, env, context) {
   try {
@@ -40,7 +42,7 @@ export async function handleCreatePayment(request, env, context) {
     const provider = new PaymentProvider(env);
     const config = await provider.getGatewaySettings();
 
-    const isDevMock = env.PAYMENT_MODE === 'mock' && env.ENVIRONMENT !== 'production';
+    const isDevMock = env.PAYMENT_MODE === 'mock' && env.ENVIRONMENT === 'development';
 
     if (!config.enabled && !isDevMock) {
       return errorResponse('FORBIDDEN', 'Payment gateway is currently disabled', 403);
@@ -131,7 +133,7 @@ export async function handleVerifyPayment(request, env, context) {
     }
 
     // Signature Verification
-    const isDevMock = env.PAYMENT_MODE === 'mock' && env.ENVIRONMENT !== 'production';
+    const isDevMock = env.PAYMENT_MODE === 'mock' && env.ENVIRONMENT === 'development';
     if (!isDevMock) {
       if (!providerSignature) {
         return errorResponse('BAD_REQUEST', 'Missing signature', 400);
@@ -240,11 +242,11 @@ export async function handleVerifyPayment(request, env, context) {
         payment_attempt_id, razorpay_order_id, razorpay_payment_id, payment_status,
         payment_verified_at, vendor_payable_total, blintzy_gross_earning,
         payment_gateway_fee, refunds_total, adjustments_total, blintzy_net_earning, revenue_status,
-        delivery_snapshot
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        delivery_snapshot, vendor_id, fulfilment_mode, delivery_block, pickup_location, pricing_snapshot
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).bind(
       internalOrderId, publicOrderId, studentId, 'received', isAnomaly ? 'anomaly' : 'processing',
-      orderType, 'classroom', deliveryBuilding, deliveryRoom,
+      orderType, 'campus', deliveryBuilding, deliveryRoom,
       orderTotal.platformFee, 0, orderTotal.deliveryFee, finalDiscount, orderTotal.grandTotal,
       finalEtaMs, nowMs, nowMs, payload.couponCode || null,
       payload.offerCode || null, payload.offerId || null,
@@ -252,7 +254,12 @@ export async function handleVerifyPayment(request, env, context) {
       nowMs, totalVendorPayable, totalBlintzyGross,
       // Accounting: Subtract final discount from blintzy_net_earning
       0, 0, 0, totalBlintzyGross - finalDiscount, 'unsettled',
-      orderSnapshotStr
+      orderSnapshotStr,
+      payload.vendorId || null,
+      payload.fulfilmentMode || null,
+      payload.deliveryBlock || null,
+      payload.pickupLocation || null,
+      payload.pricingSnapshot ? JSON.stringify(payload.pricingSnapshot) : null
     ));
 
     for (const item of finalItems) {
@@ -320,6 +327,26 @@ export async function handleVerifyPayment(request, env, context) {
 
     await env.DB.batch(stmts);
 
+    // Issue unified collection ticket (idempotent)
+    let issuedTicket = null;
+    try {
+      const tktRes = await issueCollectionTicket(env.DB, {
+        orderId: internalOrderId,
+        orderPublicId: publicOrderId,
+        businessType: 'printing',
+        vendorId: payload.vendorId || 'vendor_printing',
+        studentId
+      });
+      issuedTicket = tktRes?.ticket ? {
+        id: tktRes.ticket.id,
+        manualCode: tktRes.manualCode || tktRes.ticket.manual_code,
+        qrToken: tktRes.qrToken || null,
+        status: tktRes.ticket.status
+      } : null;
+    } catch (tktErr) {
+      console.warn('Ticket issuance error (non-fatal):', tktErr?.message);
+    }
+
     // Authoritative Referral Qualification: Process if final paid grand_total >= 1.0
     try {
       const { processOrderReferralQualification } = await import('../services/referralService.js');
@@ -330,7 +357,8 @@ export async function handleVerifyPayment(request, env, context) {
 
     return successResponse({
       status: 'paid',
-      orderId: publicOrderId
+      orderId: publicOrderId,
+      ticket: issuedTicket
     });
 
   } catch (err) {
@@ -396,6 +424,65 @@ export async function handlePaymentWebhook(request, env) {
         const paymentEntity = event.payload.payment.entity;
         const orderId = paymentEntity.order_id;
         
+        const attempt = await env.DB.prepare(`SELECT * FROM payment_attempts WHERE razorpay_order_id = ? LIMIT 1`).bind(orderId).first().catch(() => null);
+        if (attempt && attempt.status === 'pending') {
+          const amountMatches = !paymentEntity.amount || !attempt.amount_paise || Number(paymentEntity.amount) === Number(attempt.amount_paise);
+          const currencyMatches = !paymentEntity.currency || String(paymentEntity.currency).toUpperCase() === String(attempt.currency || 'INR').toUpperCase();
+          if (amountMatches && currencyMatches) {
+            const now = Date.now();
+            await env.DB.prepare(`
+              UPDATE payment_attempts
+              SET status = 'paid', razorpay_payment_id = ?, paid_at = ?, updated_at = ?
+              WHERE id = ? AND status = 'pending'
+            `).bind(paymentEntity.id, now, now, attempt.id).run();
+
+            // Materialize printing order + collection ticket if not already created by browser verification
+            const existingOrder = await env.DB.prepare(
+              `SELECT internal_id, public_id, student_id, vendor_id FROM orders WHERE payment_attempt_id = ? LIMIT 1`
+            ).bind(attempt.id).first().catch(() => null);
+
+            if (!existingOrder && attempt.checkout_payload) {
+              try {
+                const cp = JSON.parse(attempt.checkout_payload);
+                const internalOrderId = `ord_${crypto.randomUUID().replace(/-/g, '')}`;
+                const publicOrderId = cp.publicOrderId || `BLZ-${Date.now().toString().slice(-6)}`;
+                await env.DB.prepare(`
+                  INSERT INTO orders (
+                    internal_id, public_id, student_id, order_type, status,
+                    payment_attempt_id, razorpay_order_id, razorpay_payment_id, payment_status,
+                    paid_at, grand_total, vendor_id, fulfilment_mode, delivery_block, pickup_location,
+                    created_at, updated_at
+                  ) VALUES (?, ?, ?, ?, 'received', ?, ?, ?, 'paid', ?, ?, ?, ?, ?, ?, ?, ?)
+                `).bind(
+                  internalOrderId, publicOrderId, attempt.user_id, cp.orderType || 'custom_upload',
+                  attempt.id, orderId, paymentEntity.id, now,
+                  Number(attempt.amount_paise || 0) / 100,
+                  cp.vendorId || null, cp.fulfilmentMode || null, cp.deliveryBlock || null, cp.pickupLocation || null,
+                  now, now
+                ).run();
+
+                await issueCollectionTicket(env.DB, {
+                  orderId: internalOrderId,
+                  orderPublicId: publicOrderId,
+                  businessType: 'printing',
+                  vendorId: cp.vendorId || 'vendor_printing',
+                  studentId: attempt.user_id
+                });
+              } catch (matErr) {
+                console.error('Webhook order materialization error:', matErr?.message);
+              }
+            } else if (existingOrder) {
+              await issueCollectionTicket(env.DB, {
+                orderId: existingOrder.internal_id,
+                orderPublicId: existingOrder.public_id,
+                businessType: 'printing',
+                vendorId: existingOrder.vendor_id || 'vendor_printing',
+                studentId: existingOrder.student_id || attempt.user_id
+              }).catch(() => {});
+            }
+          }
+        }
+
         const payment = await env.DB.prepare(`SELECT * FROM payments WHERE provider_order_id = ?`).bind(orderId).first();
         if (payment && payment.status === 'pending') {
           await env.DB.prepare(`
@@ -447,24 +534,8 @@ export async function handlePaymentWebhook(request, env) {
 
         if (foodCheckout && foodCheckout.payment_status !== 'paid') {
           const now = Date.now();
-          await env.DB.prepare(`
-            UPDATE food_checkouts SET payment_status = 'paid', razorpay_payment_id = ?, updated_at = ? WHERE id = ?
-          `).bind(paymentEntity.id, now, foodCheckout.id).run();
-
-          await env.DB.prepare(`
-            UPDATE food_orders 
-            SET payment_status = 'paid', order_status = 'confirmed', razorpay_payment_id = ?, updated_at = ?
-            WHERE checkout_id = ?
-          `).bind(paymentEntity.id, now, foodCheckout.id).run();
-
-          const linkedFoodOrders = await env.DB.prepare(`SELECT id, order_status FROM food_orders WHERE checkout_id = ?`).bind(foodCheckout.id).all();
-          for (const ford of linkedFoodOrders.results || []) {
-            const fshId = `fsh_${crypto.randomUUID().replace(/-/g, '')}`;
-            await env.DB.prepare(`
-              INSERT INTO food_order_status_history (id, order_id, from_status, to_status, actor_type, actor_id, reason, created_at)
-              VALUES (?, ?, ?, 'confirmed', 'webhook', 'razorpay', 'Payment captured via Razorpay webhook', ?)
-            `).bind(fshId, ford.id, ford.order_status, now).run();
-          }
+          // Shared settlement: paid orders are always honoured (no refund system)
+          await settleFoodPayment(env.DB, { checkoutId: foodCheckout.id }, paymentEntity.id, 'razorpay_webhook');
 
           if (foodCheckout.student_id) {
             sendUnifiedNotification(env, {
@@ -490,34 +561,83 @@ export async function handlePaymentWebhook(request, env) {
         `).bind(orderId).first();
 
         if (foodOrder && foodOrder.payment_status !== 'paid') {
-          const now = Date.now();
-          await env.DB.prepare(`
-            UPDATE food_orders 
-            SET payment_status = 'paid',
-                order_status = 'confirmed',
-                razorpay_payment_id = ?,
-                updated_at = ?
-            WHERE id = ?
-          `).bind(paymentEntity.id, now, foodOrder.id).run();
-
-          if (foodOrder.checkout_id) {
-            await env.DB.prepare(`
-              UPDATE food_checkouts SET payment_status = 'paid', razorpay_payment_id = ?, updated_at = ? WHERE id = ?
-            `).bind(paymentEntity.id, now, foodOrder.checkout_id).run();
-          }
-
-          const fshId = `fsh_${crypto.randomUUID().replace(/-/g, '')}`;
-          await env.DB.prepare(`
-            INSERT INTO food_order_status_history (id, order_id, from_status, to_status, actor_type, actor_id, reason, created_at)
-            VALUES (?, ?, ?, 'confirmed', 'webhook', 'razorpay', 'Payment captured via Razorpay webhook', ?)
-          `).bind(fshId, foodOrder.id, foodOrder.order_status, now).run();
+          await settleFoodPayment(
+            env.DB,
+            foodOrder.checkout_id ? { checkoutId: foodOrder.checkout_id } : { orderId: foodOrder.id },
+            paymentEntity.id,
+            'razorpay_webhook'
+          );
         }
       } else if (eventType === 'payment.failed') {
         const paymentEntity = event.payload.payment.entity;
         const orderId = paymentEntity.order_id;
+        const attempt = await env.DB.prepare(`SELECT * FROM payment_attempts WHERE razorpay_order_id = ? LIMIT 1`).bind(orderId).first().catch(() => null);
+        if (attempt && attempt.status === 'pending') {
+          const amountMatches = !paymentEntity.amount || !attempt.amount_paise || Number(paymentEntity.amount) === Number(attempt.amount_paise);
+          const currencyMatches = !paymentEntity.currency || String(paymentEntity.currency).toUpperCase() === String(attempt.currency || 'INR').toUpperCase();
+          if (amountMatches && currencyMatches) {
+            const now = Date.now();
+            await env.DB.prepare(`
+              UPDATE payment_attempts
+              SET status = 'paid', razorpay_payment_id = ?, paid_at = ?, updated_at = ?
+              WHERE id = ? AND status = 'pending'
+            `).bind(paymentEntity.id, now, now, attempt.id).run();
+
+            // Materialize printing order + collection ticket if not already created by browser verification
+            const existingOrder = await env.DB.prepare(
+              `SELECT internal_id, public_id, student_id, vendor_id FROM orders WHERE payment_attempt_id = ? LIMIT 1`
+            ).bind(attempt.id).first().catch(() => null);
+
+            if (!existingOrder && attempt.checkout_payload) {
+              try {
+                const cp = JSON.parse(attempt.checkout_payload);
+                const internalOrderId = `ord_${crypto.randomUUID().replace(/-/g, '')}`;
+                const publicOrderId = cp.publicOrderId || `BLZ-${Date.now().toString().slice(-6)}`;
+                await env.DB.prepare(`
+                  INSERT INTO orders (
+                    internal_id, public_id, student_id, order_type, status,
+                    payment_attempt_id, razorpay_order_id, razorpay_payment_id, payment_status,
+                    paid_at, grand_total, vendor_id, fulfilment_mode, delivery_block, pickup_location,
+                    created_at, updated_at
+                  ) VALUES (?, ?, ?, ?, 'received', ?, ?, ?, 'paid', ?, ?, ?, ?, ?, ?, ?, ?)
+                `).bind(
+                  internalOrderId, publicOrderId, attempt.user_id, cp.orderType || 'custom_upload',
+                  attempt.id, orderId, paymentEntity.id, now,
+                  Number(attempt.amount_paise || 0) / 100,
+                  cp.vendorId || null, cp.fulfilmentMode || null, cp.deliveryBlock || null, cp.pickupLocation || null,
+                  now, now
+                ).run();
+
+                await issueCollectionTicket(env.DB, {
+                  orderId: internalOrderId,
+                  orderPublicId: publicOrderId,
+                  businessType: 'printing',
+                  vendorId: cp.vendorId || 'vendor_printing',
+                  studentId: attempt.user_id
+                });
+              } catch (matErr) {
+                console.error('Webhook order materialization error:', matErr?.message);
+              }
+            } else if (existingOrder) {
+              await issueCollectionTicket(env.DB, {
+                orderId: existingOrder.internal_id,
+                orderPublicId: existingOrder.public_id,
+                businessType: 'printing',
+                vendorId: existingOrder.vendor_id || 'vendor_printing',
+                studentId: existingOrder.student_id || attempt.user_id
+              }).catch(() => {});
+            }
+          }
+        }
+
         const payment = await env.DB.prepare(`SELECT * FROM payments WHERE provider_order_id = ?`).bind(orderId).first();
         if (payment && payment.status === 'pending') {
           await env.DB.prepare(`UPDATE payments SET status = 'failed', updated_at = ? WHERE id = ?`).bind(Date.now(), payment.id).run();
+        }
+
+        const failedAttempt = await env.DB.prepare(`SELECT * FROM payment_attempts WHERE razorpay_order_id = ? LIMIT 1`).bind(orderId).first().catch(() => null);
+        if (failedAttempt && failedAttempt.status === 'pending') {
+          await env.DB.prepare(`UPDATE payment_attempts SET status = 'failed', updated_at = ? WHERE id = ? AND status = 'pending'`).bind(Date.now(), failedAttempt.id).run();
         }
 
         const foodOrder = await env.DB.prepare(`

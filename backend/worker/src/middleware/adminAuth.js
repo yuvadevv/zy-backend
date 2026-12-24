@@ -28,7 +28,7 @@ export async function verifyAdminAuth(request, env) {
 
   const token = authHeader.split(' ')[1];
 
-  if (token === 'dev_admin' && env.ENVIRONMENT !== 'production') {
+  if (token === 'dev_admin' && env.ENVIRONMENT === 'development') {
     return {
       context: {
         admin: { id: 'admin_dev', email: 'admin@blintzy.com', role: 'super_admin', permissions: ['*'], scopes: [] },
@@ -55,7 +55,14 @@ export async function verifyAdminAuth(request, env) {
   // Check if user exists in admin_users with active status and load permissions
   let rawUser;
   try {
-    rawUser = await env.DB.prepare(`SELECT role, permissions FROM admin_users WHERE id = ? AND status = 'active'`).bind(userId).first();
+    rawUser = await env.DB.prepare(`
+      SELECT au.id, COALESCE(r.name, au.role) as role, au.permissions as permissions
+      FROM admin_users au
+      LEFT JOIN admin_user_roles aur ON au.id = aur.admin_id
+      LEFT JOIN roles r ON aur.role_id = r.id
+      WHERE au.id = ? AND au.status = 'active'
+      LIMIT 1
+    `).bind(userId).first();
   } catch (dbErr) {
     console.error('adminAuth: DB lookup failed:', dbErr?.message || dbErr);
     return { error: errorResponse('INTERNAL_ERROR', 'Database error during auth', 500) };
@@ -65,12 +72,14 @@ export async function verifyAdminAuth(request, env) {
     return { error: errorResponse('FORBIDDEN', 'Access denied. Admin privileges required.', 403) };
   }
 
-  let role = rawUser.role;
+  // Role names are compared case-insensitively ("SUPER_ADMIN" in the roles table == super_admin)
+  let role = rawUser.role ? String(rawUser.role).toLowerCase() : rawUser.role;
   let permissions = [];
   
   try {
     if (rawUser.permissions) {
-      permissions = JSON.parse(rawUser.permissions);
+      const parsed = JSON.parse(rawUser.permissions);
+      if (Array.isArray(parsed)) permissions = parsed.map(String);
     }
   } catch (e) {
     console.error('Failed to parse direct permissions:', e);
@@ -126,6 +135,53 @@ export async function verifyAdminAuth(request, env) {
   return { context: { admin: { id: userId, email: payload.email, role, permissions, scopes: adminScopes } } };
 }
 
+/**
+ * Food Admin Hub access control.
+ * A food staff member (sub_admin) has the base permission `food` plus optional tab permissions `food.<tab>`.
+ *  - `food` with NO `food.<tab>` entries  => every Food Hub tab
+ *  - `food` + some `food.<tab>` entries   => only those tabs
+ * `tabs` is a tab id or a list of tab ids; '*' means "any food access" (read-only lookups).
+ */
+export function foodTabsFor(permissions = []) {
+  if (!permissions.includes('food')) return [];
+  const listed = permissions.filter((p) => p.startsWith('food.')).map((p) => p.slice(5));
+  return listed.length ? listed : ['*'];
+}
+
+/**
+ * Counter-scoped food staff: permissions contain `foodvendor:<vendorId>`.
+ * They only ever see / touch data of those counters, and only the SCOPED tabs.
+ * Returns null for unrestricted admins (super admin, or staff without a counter assignment).
+ */
+export const SCOPED_FOOD_TABS = ['orders', 'pickup', 'inventory', 'ratings', 'support', 'analytics', '*'];
+// Every counter-scoped staff member always gets their own counter's analytics (no extra permission needed)
+const IMPLICIT_SCOPED_TABS = ['analytics'];
+export function getFoodVendorScope(admin) {
+  if (!admin || admin.role === 'super_admin') return null;
+  const ids = (admin.permissions || []).filter((p) => String(p).startsWith('foodvendor:')).map((p) => String(p).slice(11));
+  return ids.length ? ids : null;
+}
+
+export function requireFoodTab(tabs) {
+  const wanted = Array.isArray(tabs) ? tabs : [tabs];
+  return async (request, env, context) => {
+    if (!context || !context.admin) {
+      const authResult = await verifyAdminAuth(request, env);
+      if (authResult.error) return authResult.error;
+      context = { ...context, ...authResult.context };
+    }
+    if (context.admin.role === 'super_admin') return { context };
+    const mine = foodTabsFor(context.admin.permissions || []);
+    if (getFoodVendorScope(context.admin) && wanted.every((t) => IMPLICIT_SCOPED_TABS.includes(t))) return { context };
+    if (getFoodVendorScope(context.admin) && !wanted.some((t) => SCOPED_FOOD_TABS.includes(t))) {
+      return errorResponse('FORBIDDEN', 'Your account is limited to your own counter', 403);
+    }
+    const ok = mine.includes('*') ? true : (wanted.includes('*') ? mine.length > 0 : wanted.some((t) => mine.includes(t)));
+    if (!ok) return errorResponse('FORBIDDEN', 'You do not have access to this Food Hub section', 403);
+    return { context };
+  };
+}
+
 export function requirePermission(permission) {
   return async (request, env, context) => {
     if (!context || !context.admin) {
@@ -136,6 +192,12 @@ export function requirePermission(permission) {
 
     if (context.admin.role === 'super_admin') {
       return { context };
+    }
+
+    // No explicit permission (e.g. KREYA routes): require the 'kreya' section permission
+    if (!permission) {
+      if (context.admin.permissions.includes('kreya')) return { context };
+      return errorResponse('FORBIDDEN', 'Missing required permission: kreya', 403);
     }
 
     const hasExact = context.admin.permissions.includes(permission);

@@ -15,7 +15,10 @@ import {
   handleVendorGetDocuments,
   handleVendorGetActivity,
   handleVendorGetProfile,
-  handleVendorPatchProfile
+  handleVendorPatchProfile,
+  handleGetVendorPricing,
+  handleVendorVerifyCollection,
+  handleVendorGetReports
 } from './vendor.js';
 
 export const vendorRouter = new Router();
@@ -48,3 +51,6 @@ vendorRouter.get('/activity', handleVendorGetActivity);
 vendorRouter.get('/profile', handleVendorGetProfile);
 vendorRouter.patch('/profile', handleVendorPatchProfile);
 vendorRouter.post('/profile/password-changed', handleVendorPasswordChanged);
+vendorRouter.get('/pricing', handleGetVendorPricing);
+vendorRouter.get('/reports', handleVendorGetReports);
+vendorRouter.post('/verify-collection', handleVendorVerifyCollection);

@@ -373,6 +373,103 @@ export async function handleGetAudienceCount(request, env, context) {
   }
 }
 
+/** 'broadcast' = everyone sees it (also students who join later). Targeted campaigns are only visible to their recipients. */
+function audienceTypeForCampaign(f = {}) {
+  const targeted = f.mode === 'individual' || f.mode === 'selected' || f.studentIds !== undefined;
+  const narrowed = ['branchId', 'studyYearId', 'section'].some((k) => f[k] && f[k] !== 'all') || (f.service && f.service !== 'all');
+  return targeted || narrowed ? 'campaign' : 'broadcast';
+}
+
+/** Students who should see this campaign in their in-app notification list (everyone in the audience, with or without push). */
+function buildInAppAudience(filter = {}) {
+  const where = ["s.account_status = 'active'"];
+  const params = [];
+  const targeted = filter.mode === 'individual' || filter.mode === 'selected' || filter.studentIds !== undefined;
+  if (targeted) {
+    const ids = normalizeStudentIds(filter.studentIds);
+    if (ids.length === 0) return { where: ['1 = 0'], params: [] };
+    where.push(`s.id IN (${ids.map(() => '?').join(',')})`);
+    params.push(...ids);
+  }
+  if (filter.branchId && filter.branchId !== 'all') { where.push('s.branch_id = ?'); params.push(filter.branchId); }
+  if (filter.studyYearId && filter.studyYearId !== 'all') { where.push('s.study_year_id = ?'); params.push(filter.studyYearId); }
+  if (filter.section && filter.section !== 'all') { where.push('s.section = ?'); params.push(filter.section); }
+  if (filter.service === 'food') where.push('EXISTS (SELECT 1 FROM food_orders fo WHERE fo.student_id = s.id)');
+  else if (filter.service === 'printing') where.push('EXISTS (SELECT 1 FROM orders o WHERE o.student_id = s.id)');
+  return { where, params };
+}
+
+/**
+ * Deliver one campaign: in-app notification for the WHOLE audience + push to every active device.
+ * Used by the immediate broadcast and by the scheduled-campaign sender.
+ */
+export async function deliverCampaign(env, { campaignId, subscriptions, title, message, imageUrl, actionUrl, actionLabel, category, audienceFilter, adminId, now = Date.now() }) {
+  try {
+    const inAppNotifId = `notif_${campaignId}`;
+    await env.DB.prepare(`
+      INSERT OR IGNORE INTO notifications (
+        id, student_id, type, title, message, category, icon, action_label, action_url,
+        audience_type, audience_filter_snapshot, created_by, status, sent_at, created_at, updated_at
+      ) VALUES (?, 'BROADCAST', 'broadcast', ?, ?, ?, 'Megaphone', ?, ?, ?, ?, ?, 'sent', ?, ?, ?)
+    `).bind(inAppNotifId, title, message, category, actionLabel || 'Open', actionUrl, audienceTypeForCampaign(audienceFilter), JSON.stringify(audienceFilter || {}), adminId, now, now, now).run();
+
+    const { where, params } = buildInAppAudience(audienceFilter || {});
+    const rows = await env.DB.prepare(`SELECT s.id FROM students s WHERE ${where.join(' AND ')}`).bind(...params).all();
+    const studentIds = [...new Set([...(rows.results || []).map((r) => r.id), ...subscriptions.map((x) => x.student_id).filter(Boolean)])];
+    const stmts = [];
+    for (let i = 0; i < studentIds.length; i += 14) {
+      const chunk = studentIds.slice(i, i + 14);
+      const q = `INSERT OR IGNORE INTO notification_recipients (id, notification_id, user_id, delivery_status, delivered_at, created_at, updated_at) VALUES ${chunk.map(() => '(?, ?, ?, ?, ?, ?, ?)').join(', ')}`;
+      const bind = [];
+      for (const sid of chunk) bind.push(`nr_${crypto.randomUUID().replace(/-/g, '')}`, inAppNotifId, sid, 'delivered', now, now, now);
+      stmts.push(env.DB.prepare(q).bind(...bind));
+    }
+    for (let i = 0; i < stmts.length; i += 20) await env.DB.batch(stmts.slice(i, i + 20));
+  } catch (inAppErr) {
+    console.warn('[Campaign] In-app notification persistence warning:', inAppErr.message);
+  }
+
+  if (!subscriptions || subscriptions.length === 0) {
+    // In-app delivery is done; nobody has push enabled. Close the campaign so it never sits in "sending".
+    await env.DB.prepare(`UPDATE push_campaigns SET status = 'completed', completed_at = ?, updated_at = ? WHERE id = ?`).bind(now, now, campaignId).run().catch(() => {});
+    return { targetCount: 0, sentCount: 0, failedCount: 0, deactivatedTokens: 0 };
+  }
+  return broadcastToSubscriptions(env, {
+    campaignId, subscriptions, title, message, imageUrl, actionUrl,
+    data: { campaignId, category, url: actionUrl }
+  });
+}
+
+/** Send campaigns whose scheduled time has arrived. Safe to call often: each campaign is claimed atomically. */
+export async function dispatchDueCampaigns(env, { limit = 5 } = {}) {
+  await ensurePushTables(env.DB);
+  const now = Date.now();
+  const due = await env.DB.prepare(`SELECT * FROM push_campaigns WHERE status = 'scheduled' AND scheduled_at IS NOT NULL AND scheduled_at <= ? ORDER BY scheduled_at ASC LIMIT ?`).bind(now, limit).all();
+  let sent = 0;
+  for (const c of due.results || []) {
+    const claim = await env.DB.prepare(`UPDATE push_campaigns SET status = 'sending', started_at = ?, updated_at = ? WHERE id = ? AND status = 'scheduled'`).bind(now, now, c.id).run();
+    if (!claim.meta || claim.meta.changes !== 1) continue; // another worker took it
+    try {
+      let audienceFilter = {};
+      try { audienceFilter = JSON.parse(c.audience_filter_json || '{}'); } catch {}
+      const { whereClauses, params } = buildAudienceQuery(audienceFilter);
+      if (c.category === 'promotion' || c.category === 'promotions') whereClauses.push(`(ps.preferences_json IS NULL OR ps.preferences_json NOT LIKE '%"promotions":false%')`);
+      else if (c.category === 'food') whereClauses.push(`(ps.preferences_json IS NULL OR ps.preferences_json NOT LIKE '%"food_announcements":false%')`);
+      const subs = (await env.DB.prepare(`SELECT ps.id, ps.student_id, ps.fcm_token FROM push_subscriptions ps LEFT JOIN students s ON ps.student_id = s.id WHERE ${whereClauses.join(' AND ')}`).bind(...params).all()).results || [];
+      await env.DB.prepare(`UPDATE push_campaigns SET target_count = ? WHERE id = ?`).bind(subs.length, c.id).run();
+      await deliverCampaign(env, {
+        campaignId: c.id, subscriptions: subs, title: c.title, message: c.message, imageUrl: c.image_url,
+        actionUrl: c.action_url, actionLabel: c.action_label, category: c.category, audienceFilter, adminId: c.created_by || 'admin', now
+      });
+      sent++;
+    } catch (e) {
+      console.error('[Campaign] scheduled dispatch failed:', c.id, e?.message);
+      await env.DB.prepare(`UPDATE push_campaigns SET status = 'failed', updated_at = ? WHERE id = ?`).bind(Date.now(), c.id).run().catch(() => {});
+    }
+  }
+  return { due: (due.results || []).length, sent };
+}
+
 /**
  * 6. Admin Broadcast Dispatcher
  * POST /api/notifications/admin/broadcast
@@ -476,55 +573,9 @@ export async function handleAdminBroadcast(request, env, context) {
       });
     }
 
-    // Also persist into in-app notifications and notification_recipients
-    try {
-      const inAppNotifId = `notif_${campaignId}`;
-      await env.DB.prepare(`
-        INSERT INTO notifications (
-          id, student_id, type, title, message, category, icon, action_label, action_url,
-          audience_type, audience_filter_snapshot, created_by, status, sent_at, created_at, updated_at
-        ) VALUES (?, 'BROADCAST', 'broadcast', ?, ?, ?, 'Megaphone', ?, ?, 'broadcast', ?, ?, 'sent', ?, ?, ?)
-      `).bind(
-        inAppNotifId,
-        title.trim(),
-        message.trim(),
-        category,
-        actionLabel || 'Open',
-        actionUrl,
-        JSON.stringify(audienceFilter),
-        context.admin?.id || 'admin',
-        now,
-        now,
-        now
-      ).run();
-
-      const uniqueStudentIds = [...new Set(subscriptions.map(s => s.student_id).filter(Boolean))];
-      for (let i = 0; i < uniqueStudentIds.length; i += 50) {
-        const chunk = uniqueStudentIds.slice(i, i + 50);
-        const stmts = chunk.map(sid => env.DB.prepare(`
-          INSERT OR IGNORE INTO notification_recipients (
-            id, notification_id, user_id, delivery_status, delivered_at, created_at, updated_at
-          ) VALUES (?, ?, ?, 'delivered', ?, ?, ?)
-        `).bind(`nr_${crypto.randomUUID().replace(/-/g, '')}`, inAppNotifId, sid, now, now, now));
-        await env.DB.batch(stmts);
-      }
-    } catch (inAppErr) {
-      console.warn('[Admin Broadcast] In-app notification persistence warning:', inAppErr.message);
-    }
-
-    // Execute immediate broadcast in background / batch
-    const dispatchResult = await broadcastToSubscriptions(env, {
-      campaignId,
-      subscriptions,
-      title: title.trim(),
-      message: message.trim(),
-      imageUrl,
-      actionUrl,
-      data: {
-        campaignId,
-        category,
-        url: actionUrl
-      }
+    const dispatchResult = await deliverCampaign(env, {
+      campaignId, subscriptions, title: title.trim(), message: message.trim(), imageUrl, actionUrl,
+      actionLabel, category, audienceFilter, adminId: context.admin?.id || 'admin', now
     });
 
     return successResponse({
@@ -549,6 +600,7 @@ export async function handleAdminBroadcast(request, env, context) {
 export async function handleAdminGetCampaigns(request, env, context) {
   try {
     await ensurePushTables(env.DB);
+    await dispatchDueCampaigns(env).catch((e) => console.warn('Scheduled campaign sweep skipped:', e?.message));
     const url = new URL(request.url);
     const page = parseInt(url.searchParams.get('page')) || 1;
     const limit = parseInt(url.searchParams.get('limit')) || 20;
