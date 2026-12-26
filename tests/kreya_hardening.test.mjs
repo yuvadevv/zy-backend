@@ -143,5 +143,8 @@ test('KREYA hardening: lock, combos, last-portion race, double tap, price tamper
   check('staff A sees the combo order and only A orders', mine.length >= 1 && mine.every((x) => x.vendor_id === A));
   const m = (await call('GET', '/api/admin/food/money/summary', { token: OWNER })).data; const paid = m.totals.onlineCollected + m.totals.cashCollected;
   check('money still adds up after combos/races (paid = stall + BLINTZY)', Math.abs(paid - (m.totals.stallEarns + m.totals.blintzyKeeps)) < 0.01, `${paid} vs ${m.totals.stallEarns}+${m.totals.blintzyKeeps}`);
+  { const codes = d.prepare('SELECT pickup_otp FROM food_orders').all().map((x) => x.pickup_otp);
+    check('every pickup code is a simple 6-digit number', codes.length >= 3 && codes.every((c) => /^[1-9]\d{5}$/.test(c)), codes.filter((c) => !/^[1-9]\d{5}$/.test(c)).slice(0, 5).join(',') + ' n=' + codes.length);
+    check('no two orders ever share a pickup code', new Set(codes).size === codes.length, `${codes.length} orders`); }
   console.log(rows.join('\n'));
 });

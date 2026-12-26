@@ -135,6 +135,7 @@ export async function getStudentReferralDetails(db, studentId, baseUrl = 'https:
       enabled: settings.coins_enabled,
       coin_value_rupees: settings.coin_value_rupees,
       reward_per_referral: settings.referral_reward_coins,
+      pay_on: settings.referral_pay_on,
       bonus_for_friend: settings.referral_bonus_coins,
       max_percent_per_order: settings.coin_max_percent,
       min_order_amount: settings.referral_min_order_amount
@@ -198,12 +199,37 @@ export async function attributeReferral(db, referredStudentId, rawCode) {
     VALUES (?, ?, ?, ?, 'pending', ?, ?)
   `).bind(referralId, referrerId, referredStudentId, refRecord.referral_code, now, now).run();
 
+  // Admin setting: pay as soon as the friend joins with the code (no order needed)
+  let rewards = {};
+  let status = 'pending';
+  try {
+    await ensureCoinSchema(db);
+    const settings = await getCoinSettings(db);
+    if (settings.referral_pay_on === 'signup') {
+      const referrerCoins = settings.coins_enabled ? settings.referral_reward_coins : 0;
+      const refereeCoins = settings.coins_enabled ? settings.referral_bonus_coins : 0;
+      const upd = await db.prepare(`
+        UPDATE referrals SET status = 'qualified', qualifying_ref = 'signup', qualified_at = ?, updated_at = ?, referrer_coins = ?, referee_coins = ?
+        WHERE id = ? AND status = 'pending'
+      `).bind(now, now, referrerCoins, refereeCoins, referralId).run();
+      if (upd.meta && upd.meta.changes === 1) {
+        status = 'qualified';
+        const a = await creditCoins(db, referrerId, referrerCoins, 'referral_reward', `referral_reward:${referralId}`, 'A friend joined with your referral code');
+        const b = await creditCoins(db, referredStudentId, refereeCoins, 'referral_bonus', `referral_bonus:${referralId}`, 'Welcome bonus for joining with a referral');
+        rewards = { referrer_coins: a.credited ? referrerCoins : 0, referee_coins: b.credited ? refereeCoins : 0 };
+      }
+    }
+  } catch (e) {
+    console.error('Referral signup payout failed (referral stays recorded, fix via admin adjust):', e);
+  }
+
   return {
     id: referralId,
     referrer_id: referrerId,
     referred_id: referredStudentId,
-    status: 'pending',
-    created_at: now
+    status,
+    created_at: now,
+    ...rewards
   };
 }
 

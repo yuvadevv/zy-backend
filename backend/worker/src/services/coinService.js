@@ -13,7 +13,8 @@ export const COIN_DEFAULTS = {
   coin_max_percent: 50,        // a coin discount can cover at most this % of an order
   referral_reward_coins: 10,   // coins the referrer earns when a friend completes a qualifying paid order
   referral_bonus_coins: 5,     // coins the new friend earns on that same first order
-  referral_min_order_amount: 1 // minimum paid order (Rs) that counts as a qualifying order
+  referral_min_order_amount: 1, // minimum paid order (Rs) that counts as a qualifying order
+  referral_pay_on: 'signup'    // 'signup' = coins as soon as the friend joins with the code; 'order' = after their first paid order
 };
 
 const SETTING_KEYS = Object.keys(COIN_DEFAULTS);
@@ -90,7 +91,8 @@ export async function getCoinSettings(db) {
       coin_max_percent: Math.round(toNum(out.coin_max_percent, 50, 0, 100)),
       referral_reward_coins: Math.round(toNum(out.referral_reward_coins, 10, 0, 100000)),
       referral_bonus_coins: Math.round(toNum(out.referral_bonus_coins, 5, 0, 100000)),
-      referral_min_order_amount: toNum(out.referral_min_order_amount, 1, 0, 100000)
+      referral_min_order_amount: toNum(out.referral_min_order_amount, 1, 0, 100000),
+      referral_pay_on: out.referral_pay_on === 'order' ? 'order' : 'signup'
     };
   });
   return cached.value;

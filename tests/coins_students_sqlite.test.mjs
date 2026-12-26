@@ -120,3 +120,20 @@ test('coins: credit and debit are idempotent, never go negative, and refunds com
   db.raw.exec("INSERT INTO food_orders (id, student_id, payment_status, coins_used) VALUES ('fo2','carol','paid',5)");
   assert.equal((await refundCoinsForOrder(db, 'fo2')).refunded, 0);                                   // paid orders keep their coins spent
 });
+
+test('referral pays coins as soon as the friend joins with the code (no order needed), exactly once', async () => {
+  const { attributeReferral, getOrCreateReferralCode } = await import('../backend/worker/src/services/referralService.js');
+  const db = makeDB();
+  await upsertStudent(db, stu('boss'));
+  for (const f of ['f1', 'f2']) await upsertStudent(db, stu(f));
+  const code = await getOrCreateReferralCode(db, 'boss');
+  const r1 = await attributeReferral(db, 'f1', code);
+  assert.equal(r1.status, 'qualified');
+  assert.equal(await getCoinBalance(db, 'boss'), 10);          // default reward, nothing ordered
+  assert.equal(await getCoinBalance(db, 'f1'), 5);             // friend welcome bonus
+  await assert.rejects(attributeReferral(db, 'f1', code), { code: 'DUPLICATE_ATTRIBUTION' });   // same friend again: no second payout
+  await assert.rejects(attributeReferral(db, 'boss', code), { code: 'SELF_REFERRAL' });       // self-referral blocked
+  assert.equal(await getCoinBalance(db, 'boss'), 10);
+  await attributeReferral(db, 'f2', code);
+  assert.equal(await getCoinBalance(db, 'boss'), 20);          // 2 friends = 2 rewards
+});

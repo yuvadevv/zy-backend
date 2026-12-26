@@ -41,7 +41,7 @@ test('analytics and pickup code are scoped for counter staff', async () => {
   const all = await (await handleAdminGetFoodAnalytics({ url: 'http://x/api?days=14' }, { DB: db }, boss)).json();
   assert.equal(all.data.summary.totalOrders, 2);
   const list = await (await handleAdminGetFoodOrders(req(), { DB: db }, scoped)).json();
-  assert.equal(list.data.orders[0].pickup_otp, null);
+  assert.ok(list.data.orders[0].pickup_otp);   // staff see the code to match it against the student's screen
   const bossList = await (await handleAdminGetFoodOrders(req(), { DB: db }, boss)).json();
   assert.ok(bossList.data.orders[0].pickup_otp);
 });

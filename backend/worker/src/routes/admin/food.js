@@ -411,8 +411,7 @@ export async function handleAdminGetFoodOrders(request, env, context) {
     const orders = pageRows.map((o) => ({
       ...o,
       student_phone: o.student_phone || '',
-      // Counter staff must ask the student for the code (that is the whole point of verification)
-      ...(getFoodVendorScope(context?.admin) ? { pickup_otp: null } : {}),
+      // Counter staff see the 6-digit code so they can match it against what the student shows
       items: itemsByOrder.get(o.id) || []
     }));
 
@@ -459,7 +458,6 @@ export async function handleAdminGetFoodOrderById(request, env, context, orderId
       order: {
         ...order,
         student_phone: order.student_phone || '',
-        ...(getFoodVendorScope(context?.admin) ? { pickup_otp: null } : {}),
         items: items.results || []
       }
     });

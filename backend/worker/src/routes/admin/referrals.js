@@ -142,7 +142,8 @@ export async function handleAdminUpdateCoinSettings(request, env, context) {
       coin_max_percent: (v) => (Number(v) >= 0 && Number(v) <= 100 ? Math.round(Number(v)) : null),
       referral_reward_coins: (v) => (Number(v) >= 0 && Number(v) <= 100000 ? Math.round(Number(v)) : null),
       referral_bonus_coins: (v) => (Number(v) >= 0 && Number(v) <= 100000 ? Math.round(Number(v)) : null),
-      referral_min_order_amount: (v) => (Number(v) >= 0 && Number(v) <= 100000 ? Number(v) : null)
+      referral_min_order_amount: (v) => (Number(v) >= 0 && Number(v) <= 100000 ? Number(v) : null),
+      referral_pay_on: (v) => (v === 'signup' || v === 'order' ? v : null)
     };
     const now = Date.now();
     const stmts = [];

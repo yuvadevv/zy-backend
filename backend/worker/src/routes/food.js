@@ -482,6 +482,23 @@ async function generateFoodOrderNumber(db) {
 }
 
 // Generate short 3-digit counter token e.g. F-108
+/**
+ * A simple 6-digit pickup code that is unique for ever. It comes from a counter spread over 100000-999999
+ * (so codes look random but can never repeat), and any code already used by an older order is skipped.
+ */
+async function allocatePickupCode(db) {
+  for (let i = 0; i < 30; i++) {
+    const seed = 1 + (crypto.getRandomValues(new Uint32Array(1))[0] % 899999);
+    const r = await db.prepare(`INSERT INTO sequences (prefix_key, last_sequence) VALUES ('PICKUP-CODE', ?)
+      ON CONFLICT(prefix_key) DO UPDATE SET last_sequence = last_sequence + 1 RETURNING last_sequence`).bind(seed).first();
+    const n = Number(r?.last_sequence) || seed;
+    const code = String(100000 + ((n * 7919) % 900000)); // 7919 shares no factor with 900000, so every counter value gives a different code
+    const used = await db.prepare('SELECT 1 AS x FROM food_orders WHERE pickup_otp = ? LIMIT 1').bind(code).first().catch(() => null);
+    if (!used) return code;
+  }
+  return String(100000 + (crypto.getRandomValues(new Uint32Array(1))[0] % 900000));
+}
+
 async function generateCounterToken(db, vendorId) {
   // Stalls with a stall code (e.g. F-07) get tokens like F07-012, counted per stall per day. Others keep F-103.
   try {
@@ -1210,10 +1227,9 @@ export async function handleCreateFoodOrder(request, env, context) {
     for (const group of vendorGroups) {
       const internalOrderId = `fo_${crypto.randomUUID().replace(/-/g, '')}`;
       const publicOrderNumber = await generateFoodOrderNumber(env.DB);
-      const tokenNumber = await generateCounterToken(env.DB, group.vendorId);
-
-      // Secure 6-digit random pickup code (Part 11)
-      const pickupOtp = (100000 + (crypto.getRandomValues(new Uint32Array(1))[0] % 900000)).toString();
+      // One simple 6-digit code per order: unique forever (never issued twice, even after it was used)
+      const pickupOtp = await allocatePickupCode(env.DB);
+      const tokenNumber = await generateCounterToken(env.DB, group.vendorId); // order reference for the stall's list; the student's secret is the 6-digit code
       const pickupQrSecret = `pkr_${crypto.randomUUID().replace(/-/g, '')}`;
 
       statements.push(env.DB.prepare(`

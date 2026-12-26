@@ -98,7 +98,7 @@ test('KREYA full flow: students, stall staff, owner, tokens', async () => {
   check('stall B sees only B orders (2)', lb.length === 2 && lb.every((o) => o.vendor_id === B), `got ${lb.length}`);
   check('stall C sees only C orders (1)', lc.length === 1 && lc.every((o) => o.vendor_id === C), `got ${lc.length}`);
   check('every order token starts with its stall number', la.every((o) => o.token_number.startsWith('F-01-')) && lb.every((o) => o.token_number.startsWith('F-02-')) && lc.every((o) => o.token_number.startsWith('F-03-')), `${la[0].token_number} ${lb[0].token_number} ${lc[0].token_number}`);
-  check('staff never receive the pickup code in the list', [...la, ...lb, ...lc].every((o) => !o.pickup_otp));
+  check('staff see the 6-digit code in their own list (to match what the student shows)', [...la, ...lb, ...lc].every((o) => /^\d{6}$/.test(o.pickup_otp)));
   const ownerAll = (await list(OWNER)).orders; check('owner sees all 5 orders', ownerAll.length === 5, `got ${ownerAll.length}`);
 
   // TOKEN CHECKS (several ways)
