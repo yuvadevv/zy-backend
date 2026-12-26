@@ -1,7 +1,7 @@
 import { settleFoodPayment } from '../services/foodPaymentService.js';
 import { errorResponse, successResponse } from '../utils/response.js';
 import { createPayment, getPaymentByOrderId, verifyDevelopmentPayment, markPaymentPaid } from '../services/paymentService.js';
-import { PaymentProvider } from '../services/paymentProvider.js';
+import { PaymentProvider, foodPaymentEnv } from '../services/paymentProvider.js';
 import { sendTransactionalPushToStudent } from './pushNotifications.js';
 import { sendUnifiedNotification } from '../services/notificationService.js';
 import { getDeliveryScheduleConfig, createOrderDeliverySnapshot } from '../services/deliveryScheduleService.js';
@@ -378,7 +378,12 @@ export async function handlePaymentWebhook(request, env) {
     const provider = new PaymentProvider(env);
 
     try {
-      const isValid = await provider.verifyWebhookSignature(rawBody, signature);
+      let isValid = await provider.verifyWebhookSignature(rawBody, signature).catch(() => false);
+      if (!isValid) {
+        // the food Razorpay account has its own webhook secret
+        const foodEnv = await foodPaymentEnv(env);
+        if (foodEnv !== env) isValid = await new PaymentProvider(foodEnv).verifyWebhookSignature(rawBody, signature).catch(() => false);
+      }
       if (!isValid) {
         return errorResponse('BAD_REQUEST', 'Invalid webhook signature', 400);
       }

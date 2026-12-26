@@ -15,13 +15,25 @@ function createMockDB() {
   const codes = new Map(); // student_id -> code
   const referrals = new Map(); // id -> record
   const students = new Map(); // id -> student
+  const balances = new Map(); // student_id -> coins
+  const ledger = new Map(); // ref_key -> delta
 
   return {
-    _data: { codes, referrals, students },
+    _data: { codes, referrals, students, balances, ledger },
+    async batch(stmts) {
+      // credit batch: [UPDATE students (guarded by ref_key), INSERT OR IGNORE coin_ledger]
+      const [upd] = stmts;
+      const [coins, sId, key] = upd._params;
+      if (ledger.has(key)) return [{ meta: { changes: 0 } }, { meta: { changes: 0 } }];
+      balances.set(sId, (balances.get(sId) || 0) + coins);
+      ledger.set(key, coins);
+      return [{ meta: { changes: 1 } }, { meta: { changes: 1 } }];
+    },
     prepare(sql) {
       return {
         bind(...params) {
           return {
+            _params: params,
             async first() {
               if (sql.includes('FROM student_referral_codes WHERE student_id = ?')) {
                 const sId = params[0];
@@ -150,15 +162,18 @@ function createMockDB() {
                 return { success: true };
               }
               if (sql.includes('UPDATE referrals') && sql.includes("status = 'qualified'")) {
-                const [orderId, qualAt, upAt, refId] = params;
+                const [orderId, orderRef, qualAt, upAt, referrerCoins, refereeCoins, refId] = params;
                 const r = referrals.get(refId);
                 if (r && r.status === 'pending') {
                   r.status = 'qualified';
                   r.qualifying_order_id = orderId;
                   r.qualified_at = qualAt;
                   r.updated_at = upAt;
+                  r.referrer_coins = referrerCoins;
+                  r.referee_coins = refereeCoins;
+                  return { success: true, meta: { changes: 1 } };
                 }
-                return { success: true };
+                return { success: true, meta: { changes: 0 } };
               }
               if (sql.includes('UPDATE referrals') && sql.includes("status = 'pending'")) {
                 const [upAt, refId] = params;
@@ -313,3 +328,33 @@ test('Referral Attribution - rejects non-existent referral code', async () => {
   );
 });
 
+
+test('Coins - qualifying first order pays referrer and friend once (idempotent)', async () => {
+  const db = createMockDB();
+  const code = await getOrCreateReferralCode(db, 'ref_coins');
+  await attributeReferral(db, 'friend_1', code);
+
+  const res = await processOrderReferralQualification(db, 'friend_1', 'chk_1', 120, { kind: 'food' });
+  assert.equal(res.qualified, true);
+  assert.equal(res.referrer_coins, 10);
+  assert.equal(res.referee_coins, 5);
+  assert.equal(db._data.balances.get('ref_coins'), 10);
+  assert.equal(db._data.balances.get('friend_1'), 5);
+
+  // A second order never pays again
+  const again = await processOrderReferralQualification(db, 'friend_1', 'chk_2', 300, { kind: 'food' });
+  assert.equal(again.qualified, false);
+  assert.equal(db._data.balances.get('ref_coins'), 10);
+});
+
+test('Coins - computeCoinRedemption respects balance, percent cap and the Rs 1 minimum', async () => {
+  const { computeCoinRedemption } = await import('../backend/worker/src/services/coinService.js');
+  const rules = { coins_enabled: true, coin_value_rupees: 1, coin_max_percent: 50 };
+  assert.deepEqual(computeCoinRedemption(rules, 100, 80), { coins: 40, discount: 40, maxCoins: 40 });   // capped at 50%
+  assert.equal(computeCoinRedemption(rules, 10, 80).coins, 10);                                         // balance is the limit
+  assert.equal(computeCoinRedemption(rules, 100, 1).coins, 0);                                          // Rs 1 order: nothing to spend
+  assert.equal(computeCoinRedemption({ ...rules, coin_max_percent: 100 }, 500, 20).coins, 19);          // always leaves Rs 1
+  assert.equal(computeCoinRedemption({ ...rules, coin_value_rupees: 0.5 }, 100, 80).discount, 40);     // 1 coin = 50 paise, 50% of 80 = Rs 40
+  assert.equal(computeCoinRedemption({ ...rules, coins_enabled: false }, 100, 80).coins, 0);
+  assert.equal(computeCoinRedemption(rules, 100, 80, 7).coins, 7);                                      // user asked for fewer
+});

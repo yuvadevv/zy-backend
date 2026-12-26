@@ -22,8 +22,14 @@ export function autoSlotRows() {
 const CLOSED_ORDER_STATES = ['cancelled', 'rejected', 'expired'];
 
 let schemaReady = false;
+let schemaInFlight = null;
+// Many students can hit a cold server at the same moment: run the one-time setup once, everyone else waits for it.
 export async function ensurePickupSlotSchema(db) {
   if (schemaReady) return;
+  if (!schemaInFlight) schemaInFlight = setupPickupSchema(db).finally(() => { schemaInFlight = null; });
+  await schemaInFlight;
+}
+async function setupPickupSchema(db) {
   await db.prepare(`CREATE TABLE IF NOT EXISTS food_pickup_slots (
     id TEXT PRIMARY KEY,
     vendor_id TEXT,
@@ -36,7 +42,7 @@ export async function ensurePickupSlotSchema(db) {
   )`).run();
   const cols = ((await db.prepare('PRAGMA table_info(food_orders)').all()).results || []).map((c) => c.name);
   for (const [name, type] of [['pickup_slot_id', 'TEXT'], ['pickup_slot_label', 'TEXT'], ['pickup_at', 'INTEGER']]) {
-    if (!cols.includes(name)) await db.prepare(`ALTER TABLE food_orders ADD COLUMN ${name} ${type}`).run().catch(() => {});
+    if (!cols.includes(name)) { try { await db.prepare(`ALTER TABLE food_orders ADD COLUMN ${name} ${type}`).run(); } catch { /* another request added it first */ } }
   }
   schemaReady = true;
 }

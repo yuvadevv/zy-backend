@@ -13,6 +13,47 @@ function timingSafeEqual(a, b) {
   return mismatch === 0;
 }
 
+// ---- Separate Razorpay account for FOOD (keys saved by the owner in the admin panel) ----
+async function cryptoKey(env) {
+  const secret = env.SETTINGS_ENCRYPTION_KEY || env.SUPABASE_SERVICE_ROLE_KEY || env.JWT_SECRET || '';
+  if (!secret) throw new Error('No server secret available to protect payment keys');
+  const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(`blintzy-pay-accounts:${secret}`));
+  return crypto.subtle.importKey('raw', hash, 'AES-GCM', false, ['encrypt', 'decrypt']);
+}
+const b64 = (u8) => btoa(String.fromCharCode(...u8));
+const unb64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+export async function encryptSecret(env, text) {
+  if (!text) return null;
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, await cryptoKey(env), new TextEncoder().encode(text)));
+  return `${b64(iv)}.${b64(ct)}`;
+}
+export async function decryptSecret(env, blob) {
+  if (!blob) return '';
+  const [iv, ct] = String(blob).split('.');
+  const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64(iv) }, await cryptoKey(env), unb64(ct));
+  return new TextDecoder().decode(pt);
+}
+export async function ensurePaymentAccountsTable(db) {
+  await db.prepare(`CREATE TABLE IF NOT EXISTS payment_accounts (
+    account TEXT PRIMARY KEY, key_id TEXT, key_secret_enc TEXT, webhook_secret_enc TEXT,
+    enabled INTEGER DEFAULT 1, updated_by TEXT, updated_at INTEGER)`).run();
+}
+export async function getPaymentAccountRow(db, account = 'food') {
+  try { await ensurePaymentAccountsTable(db); return await db.prepare('SELECT * FROM payment_accounts WHERE account = ?').bind(account).first(); }
+  catch { return null; }
+}
+/** Env copy whose Razorpay keys are the food account's, when the owner has saved and enabled them. Falls back to the main keys. */
+export async function foodPaymentEnv(env) {
+  const row = await getPaymentAccountRow(env.DB, 'food');
+  if (!row || !row.enabled || !row.key_id || !row.key_secret_enc) return env;
+  try {
+    return { ...env, RAZORPAY_KEY_ID: row.key_id, RAZORPAY_KEY_SECRET: await decryptSecret(env, row.key_secret_enc),
+      RAZORPAY_WEBHOOK_SECRET: row.webhook_secret_enc ? await decryptSecret(env, row.webhook_secret_enc) : env.RAZORPAY_WEBHOOK_SECRET };
+  } catch (e) { console.error('Food payment keys could not be read, using main keys:', e.message); return env; }
+}
+export async function foodPaymentProvider(env) { return new PaymentProvider(await foodPaymentEnv(env)); }
+
 export class PaymentProvider {
   constructor(env) {
     this.env = env;
