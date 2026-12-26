@@ -1,3 +1,4 @@
+import { getOrSetCache } from '../utils/cache.js';
 import { listSlotOptions } from '../services/foodPickupSlots.js';
 import { Router } from '../core/Router.js';
 import { submitFoodUtrPayment } from '../services/foodUpiService.js';
@@ -8,6 +9,8 @@ import {
   handleGetFoodProductById,
   handleGetFoodCategories,
   handlePreviewFoodOrder,
+  handleValidateFoodCoupon,
+  handleListFoodCoupons,
   handleStudentCancelFoodOrder,
   handleRateFoodOrder,
   handleGetFoodOrderRating,
@@ -144,8 +147,19 @@ async function requireFoodVendorAuth(request, env, context) {
 // ==========================================
 foodRouter.get('/vendors', (req, env, ctx) => cachedResponse(`food:vendors:${new URL(req.url).search}`, 3000, () => handleGetFoodVendors(req, env, ctx)));
 foodRouter.get('/products', (req, env, ctx) => cachedResponse(`food:products:${new URL(req.url).search}`, 3000, () => handleGetFoodProducts(req, env, ctx)));
+// Dish / stall pictures uploaded by staff (stored in D1, served with long caching)
+foodRouter.get('/img/:id', async (req, env) => {
+  try {
+    const row = await env.DB.prepare('SELECT mime, data FROM food_images WHERE id = ?').bind(req.params.id).first();
+    if (!row) return new Response('Not found', { status: 404 });
+    const b64 = String(row.data);
+    const bin = atob(b64); const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return new Response(bytes, { status: 200, headers: { 'Content-Type': row.mime, 'Cache-Control': 'public, max-age=31536000, immutable', 'Access-Control-Allow-Origin': '*', 'Cross-Origin-Resource-Policy': 'cross-origin' } });
+  } catch { return new Response('Not found', { status: 404 }); }
+});
 foodRouter.get('/products/:id', (req, env, ctx) => handleGetFoodProductById(req, env, ctx, req.params.id));
-foodRouter.get('/categories', (req, env, ctx) => cachedResponse('food:categories', 30000, () => handleGetFoodCategories(req, env, ctx)));
+foodRouter.get('/categories', (req, env, ctx) => cachedResponse(`food:categories:${new URL(req.url).search}`, 30000, () => handleGetFoodCategories(req, env, ctx)));
 
 // ==========================================
 // VENDOR OPERATIONS ENDPOINTS (Isolated Data)
@@ -273,7 +287,8 @@ foodRouter.get('/vendor/menu/export-csv', requireFoodVendorAuth, handleVendorExp
 foodRouter.get('/pickup-slots', async (req, env) => {
   try {
     const ids = (new URL(req.url).searchParams.get('vendorIds') || '').split(',').map((x) => x.trim()).filter(Boolean);
-    const data = await listSlotOptions(env.DB, { vendorIds: ids });
+    // 3s cache + coalescing: a rush of students opening the dish page must not become a rush of database queries
+    const { value: data } = await getOrSetCache(`food:slots:${ids.sort().join(',')}:${Math.floor(Date.now() / 60000)}`, 3000, () => listSlotOptions(env.DB, { vendorIds: ids }));
     return new Response(JSON.stringify({ success: true, data }), { headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' } });
   } catch (err) {
     console.error('Pickup slots error:', err);
@@ -281,6 +296,8 @@ foodRouter.get('/pickup-slots', async (req, env) => {
   }
 });
 foodRouter.post('/orders/preview', handlePreviewFoodOrder);
+foodRouter.post('/coupons/validate', requireStudentAuth, handleValidateFoodCoupon);
+foodRouter.get('/coupons', handleListFoodCoupons);
 
 // 2. Quick pickup verification by ID
 foodRouter.post('/orders/:id/verify-pickup', requireFoodVendorAuth, (req, env, ctx) => handleVerifyFoodPickup(req, env, ctx, req.params.id));

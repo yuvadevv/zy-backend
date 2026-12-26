@@ -9,12 +9,16 @@ import {
   ITEM_IMAGE_MAP 
 } from '../config/foodMenu.js';
 import { getStudentByUserId, verifyStudentAcademicProfile } from '../services/studentService.js';
-import { PaymentProvider } from '../services/paymentProvider.js';
+import { ensureMoneySchema, getPlatformFee } from '../services/foodMoneyService.js';
+import { PaymentProvider, foodPaymentEnv } from '../services/paymentProvider.js';
 import { sendTransactionalPushToStudent } from './pushNotifications.js';
 import { sendUnifiedNotification } from '../services/notificationService.js';
+import { notifyStaffOfNewOrders } from '../services/staffPushService.js';
+import { evaluateCoupon, redeemCoupon, releaseCoupon, listPublicCoupons } from '../services/foodCouponService.js';
 import { resolvePickupSelection, listSlotOptions } from '../services/foodPickupSlots.js';
 import { issueCollectionTicket } from '../services/ticketService.js';
 import { isOpenNow } from '../config/foodHours.js';
+import { getCoinSettings, getCoinBalance, computeCoinRedemption, debitCoins, creditCoins, ensureCoinSchema, refundCoinsForOrder } from '../services/coinService.js';
 import { settleFoodPayment, cancelFailedPaymentForStudent, FOOD_PAYMENT_EXPIRY_MS, expireStalePendingFoodOrders, cancelFoodOrderByStudent } from '../services/foodPaymentService.js';
 
 let foodTablesInitialized = false;
@@ -26,6 +30,17 @@ const PRODUCTS_CACHE_TTL = 2000; // 2 seconds per server instance (admin changes
 let productsCacheGeneration = 0; // bumped on every invalidate so a reader that started before an edit can never re-cache old data
 
 /** product_id -> { avg, count } built from student ratings of orders that contained the item */
+/** Which counters a request is about: campus counters (default), fest stalls ('kreya27') or both ('all'). */
+export function parseFoodScope(url) {
+  const raw = (url.searchParams.get('scope') || '').toLowerCase();
+  return raw === 'kreya27' || raw === 'all' ? raw : 'campus';
+}
+export function foodScopeSql(scope, alias = 'v') {
+  if (scope === 'kreya27') return `${alias}.event_scope = 'kreya27'`;
+  if (scope === 'all') return '1=1';
+  return `(${alias}.event_scope IS NULL OR ${alias}.event_scope = '')`;
+}
+
 export async function getItemRatingMap(db) {
   const map = {};
   try {
@@ -41,6 +56,8 @@ export async function getItemRatingMap(db) {
 
 let menuSortColumnReady = false;
 /** food_menu_items.sort_order = the owner's chosen display position (1 = first). NULL = not pinned. */
+import { isKreyaLocked } from '../services/kreya27Service.js';
+import { ensureComboColumn, attachComboInfo, findUnservableCombo, parseComboItems } from '../services/foodComboService.js';
 export async function ensureMenuSortColumn(db) {
   if (menuSortColumnReady) return;
   const cols = await db.prepare('PRAGMA table_info(food_menu_items)').all();
@@ -260,7 +277,12 @@ export async function ensureFoodTables(db) {
       "ALTER TABLE food_vendors ADD COLUMN announcement TEXT",
       "ALTER TABLE food_vendors ADD COLUMN temporary_closure_reason TEXT",
       "ALTER TABLE food_vendors ADD COLUMN auto_accept_orders INTEGER DEFAULT 0",
-      "ALTER TABLE food_vendors ADD COLUMN pickup_tested INTEGER DEFAULT 1"
+      "ALTER TABLE food_vendors ADD COLUMN pickup_tested INTEGER DEFAULT 1",
+      "ALTER TABLE food_vendors ADD COLUMN event_scope TEXT",
+      "ALTER TABLE food_vendors ADD COLUMN stall_tagline TEXT",
+      "ALTER TABLE food_vendors ADD COLUMN stall_cuisine TEXT",
+      "ALTER TABLE food_vendors ADD COLUMN stall_sort INTEGER DEFAULT 0",
+      "ALTER TABLE food_vendors ADD COLUMN stall_code TEXT"
     ];
     for (const sql of vendorColumns) {
       try { await db.prepare(sql).run(); } catch {}
@@ -460,10 +482,22 @@ async function generateFoodOrderNumber(db) {
 }
 
 // Generate short 3-digit counter token e.g. F-108
-async function generateCounterToken(db) {
+async function generateCounterToken(db, vendorId) {
+  // Stalls with a stall code (e.g. F-07) get tokens like F07-012, counted per stall per day. Others keep F-103.
   try {
+    const day = new Date(Date.now() + 5.5 * 3600 * 1000).toISOString().slice(0, 10);
+    let code = '';
+    if (vendorId) {
+      const v = await db.prepare('SELECT stall_code FROM food_vendors WHERE id = ?').bind(vendorId).first().catch(() => null);
+      code = String(v?.stall_code || '').toUpperCase().replace(/[^A-Z0-9-]/g, '').slice(0, 8);
+    }
+    if (code) {
+      const r = await db.prepare(`INSERT INTO sequences (prefix_key, last_sequence) VALUES (?, 1)
+        ON CONFLICT(prefix_key) DO UPDATE SET last_sequence = last_sequence + 1 RETURNING last_sequence`).bind(`TOKEN-ST-${day}-${vendorId}`).first();
+      return `${code}-${String(r?.last_sequence || 1).padStart(3, '0')}`;
+    }
     // Token counter resets at midnight IST (campus local time), not midnight UTC
-    const todayPrefix = `TOKEN-FD-${new Date(Date.now() + 5.5 * 3600 * 1000).toISOString().slice(0, 10)}`;
+    const todayPrefix = `TOKEN-FD-${day}`;
     const seqResult = await db.prepare(`
       INSERT INTO sequences (prefix_key, last_sequence)
       VALUES (?, 101)
@@ -522,7 +556,9 @@ export async function handleGetFoodProducts(request, env, context) {
     const dietary = url.searchParams.get('dietary');
     const search = url.searchParams.get('search');
     const isDefaultQuery = !search && !url.searchParams.get('includeUnavailable');
-    const cacheKey = `${vendorId || 'all'}_${categoryId || 'all'}_${dietary || 'all'}`;
+    const scope = parseFoodScope(url);
+    if (scope === 'kreya27' && await isKreyaLocked(env.DB, env).catch(() => false)) return successResponse({ products: [], total: 0, locked: true }, 200, { 'Cache-Control': 'no-store' });
+    const cacheKey = `${scope}_${vendorId || 'all'}_${categoryId || 'all'}_${dietary || 'all'}`;
     const cacheGeneration = productsCacheGeneration;
 
     if (isDefaultQuery) {
@@ -580,6 +616,7 @@ export async function handleGetFoodProducts(request, env, context) {
     // Only active and approved vendors
     // (an item with no vendor row is NOT orderable, so it must not be shown either)
     conditions.push("v.id IS NOT NULL AND v.status = 'active'");
+    conditions.push(foodScopeSql(scope, 'v'));
     conditions.push("(v.onboarding_status = 'approved' OR v.onboarding_status IS NULL)");
     conditions.push("COALESCE(v.is_accepting_orders, 1) = 1");
 
@@ -592,6 +629,7 @@ export async function handleGetFoodProducts(request, env, context) {
     `;
 
     await ensureMenuSortColumn(env.DB);
+    await ensureComboColumn(env.DB);
     const rows = await env.DB.prepare(sql).bind(...params).all();
     const itemRatings = await getItemRatingMap(env.DB);
     const salesMap = await getDishSalesMap(env.DB).catch(() => ({}));
@@ -631,6 +669,7 @@ export async function handleGetFoodProducts(request, env, context) {
       };
     });
 
+    await attachComboInfo(env.DB, products, new Map((rows.results || []).map((r) => [r.id, r])));
     const responsePayload = { products, total: products.length };
     if (isDefaultQuery && cacheGeneration === productsCacheGeneration) {
       productsCache.set(cacheKey, { timestamp: Date.now(), data: responsePayload });
@@ -663,6 +702,7 @@ export async function handleGetFoodProductById(request, env, context, id) {
 
     const fallbackImg = getFoodImageFallback(row.id, row.category_id);
     const fallbackDesc = ITEM_IMAGE_MAP[row.id]?.description || 'Freshly prepared at campus counter.';
+    await ensureComboColumn(env.DB);
 
     const product = {
       id: row.id,
@@ -681,6 +721,8 @@ export async function handleGetFoodProductById(request, env, context, id) {
       openingHours: row.opening_hours || '8:00 AM - 10:00 PM',
       mealType: row.meal_type || 'all_day'
     };
+    const withCombo = (await env.DB.prepare('SELECT * FROM food_menu_items WHERE id = ?').bind(id).first()) || row;
+    await attachComboInfo(env.DB, [product], new Map([[id, withCombo]]));
 
     return successResponse({ product });
   } catch (err) {
@@ -697,10 +739,11 @@ export async function handleGetFoodCategories(request, env, context) {
   try {
     await ensureFoodTables(env.DB);
     const rows = await env.DB.prepare(`
-      SELECT category_id, COUNT(*) as count 
-      FROM food_menu_items 
-      WHERE is_available = 1 
-      GROUP BY category_id
+      SELECT m.category_id AS category_id, COUNT(*) as count 
+      FROM food_menu_items m
+      JOIN food_vendors v ON v.id = m.vendor_id
+      WHERE m.is_available = 1 AND ${foodScopeSql(parseFoodScope(new URL(request.url)), 'v')}
+      GROUP BY m.category_id
     `).all();
 
     const categories = (rows.results || []).map(r => ({
@@ -725,10 +768,12 @@ export async function handleGetFoodVendors(request, env, context) {
     await ensureFoodTables(env.DB);
     const rows = await env.DB.prepare(`
       SELECT id, name, counter_location, contact, status, opening_hours, vendor_type,
-             logo_url, banner_url, onboarding_status, is_accepting_orders, announcement
+             logo_url, banner_url, onboarding_status, is_accepting_orders, announcement,
+             event_scope, stall_tagline, stall_cuisine, stall_sort, stall_code
       FROM food_vendors
       WHERE status = 'active' AND (onboarding_status = 'approved' OR onboarding_status IS NULL)
-      ORDER BY name
+        AND ${foodScopeSql(parseFoodScope(new URL(request.url)), 'food_vendors')}
+      ORDER BY COALESCE(stall_sort, 0), name
     `).all();
 
     let ratingMap = {};
@@ -747,13 +792,20 @@ export async function handleGetFoodVendors(request, env, context) {
       status: r.status,
       openingHours: r.opening_hours || '8:00 AM - 10:00 PM',
       vendorType: 'canteen',
-      image: '/images/food/chopsticks_cover.webp',
+      image: (r.event_scope && r.banner_url) ? r.banner_url : '/images/food/chopsticks_cover.webp',
+      logoUrl: r.logo_url || null,
+      bannerUrl: r.banner_url || null,
+      eventScope: r.event_scope || null,
+      stallCode: r.stall_code || null,
+      tagline: r.stall_tagline || null,
+      cuisine: r.stall_cuisine || null,
       isAcceptingOrders: r.is_accepting_orders !== 0,
       isOpenNow: r.is_accepting_orders !== 0 && isOpenNow(r.opening_hours),
       announcement: r.announcement
     }));
 
-    return successResponse({ vendors });
+    const festLocked = await isKreyaLocked(env.DB, env).catch(() => false);
+    return successResponse({ vendors: festLocked ? vendors.filter((v) => v.eventScope !== 'kreya27') : vendors });
   } catch (err) {
     console.error('Get Food Vendors Error:', err);
     return errorResponse('SERVER_ERROR', 'Failed to retrieve food vendors', 500);
@@ -779,14 +831,45 @@ export async function handlePreviewFoodOrder(request, env, context) {
       return errorResponse('BAD_REQUEST', validation.error, 400);
     }
 
+    const feePerOrder = await getPlatformFee(env.DB);
+    const platformFee = Math.round(feePerOrder * validation.vendorGroups.length * 100) / 100;
     return successResponse({
       ...validation,
       subtotal: validation.checkoutSubtotal,
       grandTotal: validation.checkoutGrandTotal,
+      platformFeePerOrder: feePerOrder,
+      platformFee,
+      payableWithFee: Math.round((validation.checkoutGrandTotal + platformFee) * 100) / 100,
     });
   } catch (err) {
     console.error('Food Order Preview Error:', err);
     return errorResponse('SERVER_ERROR', 'Failed to calculate food order pricing', 500);
+  }
+}
+
+/** Check a coupon code against a cart: POST /api/food/coupons/validate { code, items } */
+export async function handleValidateFoodCoupon(request, env, context) {
+  try {
+    await ensureFoodTables(env.DB);
+    const { code, items } = await request.json();
+    const validation = await validateAndPriceFoodMultiOrder(env.DB, items);
+    if (!validation.success) return errorResponse('BAD_REQUEST', validation.error, 400);
+    const ev = await evaluateCoupon(env.DB, { code, studentId: context.user?.id, groups: validation.vendorGroups });
+    if (!ev.ok) return errorResponse('BAD_REQUEST', ev.error, 400);
+    return successResponse({ code: ev.coupon.code, label: ev.label, discount: ev.discount, newTotal: Math.round((validation.checkoutGrandTotal - ev.discount) * 100) / 100, description: ev.coupon.description || null });
+  } catch (err) {
+    console.error('Coupon validate error:', err);
+    return errorResponse('SERVER_ERROR', 'Could not check the coupon', 500);
+  }
+}
+
+/** Public coupon codes shown on the cart: GET /api/food/coupons?vendorIds=a,b */
+export async function handleListFoodCoupons(request, env) {
+  try {
+    const ids = (new URL(request.url).searchParams.get('vendorIds') || '').split(',').map((x) => x.trim()).filter(Boolean);
+    return successResponse({ coupons: await listPublicCoupons(env.DB, ids) });
+  } catch (err) {
+    return successResponse({ coupons: [] });
   }
 }
 
@@ -833,6 +916,27 @@ export async function handleCreateFoodOrder(request, env, context) {
       return errorResponse('PROFILE_COMPLETION_REQUIRED', academicVerification.message, 403);
     }
 
+    // Fest (KREYA'27) stalls run on their own switch (per-stall accepting + master switch), so the campus-food launch lock
+    // does not apply when EVERY dish in the cart belongs to a fest stall. The app-wide "stop all orders" still applies.
+    let festOnlyCart = false;
+    let hasFestItem = false;
+    try {
+      const peek = await request.clone().json().catch(() => null);
+      const ids = [...new Set((Array.isArray(peek?.items) ? peek.items : []).map((i) => i?.productId || i?.id).filter(Boolean))].slice(0, 40);
+      if (ids.length) {
+        const r = await env.DB.prepare(
+          `SELECT COUNT(*) AS total, SUM(CASE WHEN v.event_scope = 'kreya27' THEN 1 ELSE 0 END) AS fest
+           FROM food_menu_items m LEFT JOIN food_vendors v ON v.id = m.vendor_id WHERE m.id IN (${ids.map(() => '?').join(',')})`
+        ).bind(...ids).first();
+        festOnlyCart = !!r && r.total === ids.length && Number(r.fest) === ids.length;
+        hasFestItem = !!r && Number(r.fest) > 0;
+      }
+    } catch { festOnlyCart = false; }
+    // The owner can lock the whole fest (or schedule its opening): fest dishes cannot be ordered while it is closed
+    if (hasFestItem && await isKreyaLocked(env.DB, env).catch(() => false)) {
+      return errorResponse('KREYA_LOCKED', "KREYA'27 ordering is not open yet. Please check back when the fest opens.", 403);
+    }
+
     // Check if food service or orders are locked/stopped by administration
     try {
       const { results: settingRows } = await env.DB.prepare(
@@ -854,7 +958,7 @@ export async function handleCreateFoodOrder(request, env, context) {
       const isEnabled = fSettings.food_service_enabled === undefined || fSettings.food_service_enabled === true || fSettings.food_service_enabled === 'true';
       const isMainLocked = fSettings.food_service_main_locked === undefined || fSettings.food_service_main_locked === true || fSettings.food_service_main_locked === 'true';
 
-      if (!isEnabled) {
+      if (!isEnabled && !festOnlyCart) {
         const msg = fSettings.food_service_lock_message || 'Campus Food ordering is currently locked by administration.';
         return errorResponse('SERVICE_LOCKED', msg, 403);
       }
@@ -863,7 +967,7 @@ export async function handleCreateFoodOrder(request, env, context) {
       // Server-side environment only (client headers like Origin/Referer are spoofable and must never grant a bypass)
       const isTestingClient = env.ENVIRONMENT === 'development' || env.BLINTZY_ENV === 'staging';
       
-      if (isMainLocked && !isTestingClient) {
+      if (isMainLocked && !isTestingClient && !festOnlyCart) {
         const msg = fSettings.food_service_lock_message || 'Campus Food ordering is launching soon! Please check back later.';
         return errorResponse('SERVICE_LOCKED', msg, 403);
       }
@@ -925,11 +1029,60 @@ export async function handleCreateFoodOrder(request, env, context) {
     const { vendorGroups, checkoutSubtotal, checkoutGrandTotal } = validation;
     const now = Date.now();
 
+    // 3a. A combo cannot be sold while one of the dishes inside it is sold out
+    await ensureComboColumn(env.DB);
+    const brokenCombo = await findUnservableCombo(env.DB, vendorGroups.flatMap((g) => g.items));
+    if (brokenCombo) return errorResponse('CONFLICT', `"${brokenCombo}" is not available right now because one of its dishes is sold out.`, 409);
+
     // 3b. Pickup time (quick 5/15/30 min or a counter slot). Checked before any stock is reserved.
     const pickup = await resolvePickupSelection(env.DB, body.pickupSlot, { vendorIds: vendorGroups.map((g) => g.vendorId), now });
     if (pickup.error) {
       return errorResponse(pickup.code === 'SLOT_FULL' ? 'SLOT_FULL' : (pickup.status === 409 ? 'SLOT_UNAVAILABLE' : 'BAD_REQUEST'), pickup.error, pickup.status || 400);
     }
+
+    // 3c. Coupon code (checked on the server; the app only sends the code), then BLINTZY Coins on what is left
+    let couponEval = null;
+    let couponDiscountTotal = 0;
+    if (body.couponCode) {
+      couponEval = await evaluateCoupon(env.DB, { code: body.couponCode, studentId, groups: vendorGroups });
+      if (!couponEval.ok) return errorResponse('BAD_REQUEST', couponEval.error, 400);
+      couponDiscountTotal = couponEval.discount;
+    }
+    const afterCoupon = Math.round((checkoutGrandTotal - couponDiscountTotal) * 100) / 100;
+
+    await ensureCoinSchema(env.DB);
+    let coinsToUse = 0;
+    let coinDiscountTotal = 0;
+    if (body.useCoins) {
+      const coinSettings = await getCoinSettings(env.DB);
+      const balance = await getCoinBalance(env.DB, studentId);
+      const red = computeCoinRedemption(coinSettings, balance, afterCoupon, body.coinsToUse === undefined ? Infinity : body.coinsToUse);
+      coinsToUse = red.coins;
+      coinDiscountTotal = red.discount;
+    }
+    await ensureMoneySchema(env.DB);
+    const feePerOrder = await getPlatformFee(env.DB);
+    const platformFeeTotal = Math.round(feePerOrder * vendorGroups.length * 100) / 100;
+    const payableTotal = Math.round((afterCoupon - coinDiscountTotal + platformFeeTotal) * 100) / 100;
+    // spread the discounts over the counters in proportion to each counter's bill (last counter takes the rounding)
+    let discountLeft = coinDiscountTotal;
+    let coinsLeft = coinsToUse;
+    vendorGroups.forEach((g, idx) => {
+      const last = idx === vendorGroups.length - 1;
+      const couponShare = couponEval?.shares?.[g.vendorId] || 0;
+      const afterC = Math.round((g.grandTotal - couponShare) * 100) / 100;
+      const share = last ? discountLeft : Math.min(discountLeft, Math.round(coinDiscountTotal * (afterC / afterCoupon) * 100) / 100);
+      const coinShare = last ? coinsLeft : Math.min(coinsLeft, Math.round(coinsToUse * (afterC / afterCoupon)));
+      g.couponDiscount = couponShare;
+      g.coinDiscount = share; g.coinsUsed = coinShare;
+      g.discountTotal = Math.round((couponShare + share) * 100) / 100;
+      g.platformFee = feePerOrder;
+      // a coupon made by the stall itself is paid by the stall; coins and BLINTZY coupons are paid by BLINTZY
+      g.stallCouponCost = couponEval?.coupon?.vendor_id ? couponShare : 0;
+      g.payableTotal = Math.round((afterC - share + feePerOrder) * 100) / 100;
+      discountLeft = Math.round((discountLeft - share) * 100) / 100;
+      coinsLeft -= coinShare;
+    });
 
     // 4. Create Parent Checkout Identity
     const internalCheckoutId = `chk_${crypto.randomUUID().replace(/-/g, '')}`;
@@ -945,27 +1098,28 @@ export async function handleCreateFoodOrder(request, env, context) {
       initialPaymentStatus = 'pending';
       initialOrderStatus = 'payment_pending';
 
-      const provider = new PaymentProvider(env);
+      const foodEnv = await foodPaymentEnv(env);
+      const provider = new PaymentProvider(foodEnv);
       const isDevMock = env.PAYMENT_MODE === 'mock' && env.ENVIRONMENT === 'development';
 
       if (isDevMock) {
         razorpayOrderId = `mock_food_order_${internalCheckoutId.slice(4, 14)}_${Date.now()}`;
         paymentData = {
           providerOrderId: razorpayOrderId,
-          amount: checkoutGrandTotal,
+          amount: payableTotal,
           currency: 'INR',
           keyId: 'mock_key',
         };
       } else {
         const receiptId = `chk_${internalCheckoutId.slice(4, 14)}`;
         try {
-          const gwOrder = await provider.createOrder(checkoutGrandTotal, 'INR', receiptId);
+          const gwOrder = await provider.createOrder(payableTotal, 'INR', receiptId);
           razorpayOrderId = gwOrder.id;
           paymentData = {
             providerOrderId: gwOrder.id,
-            amount: checkoutGrandTotal,
+            amount: payableTotal,
             currency: 'INR',
-            keyId: env.RAZORPAY_KEY_ID,
+            keyId: foodEnv.RAZORPAY_KEY_ID,
           };
         } catch (gwErr) {
           console.error('Razorpay Order Creation Failed:', gwErr);
@@ -976,6 +1130,25 @@ export async function handleCreateFoodOrder(request, env, context) {
       initialPaymentStatus = 'pending';
       initialOrderStatus = 'confirmed';
     }
+
+    // 5b. Take the coins now (so they cannot be spent twice); they are returned if the order fails or is never paid
+    if (coinsToUse > 0) {
+      const taken = await debitCoins(env.DB, studentId, coinsToUse, 'order_redeem', `redeem:${internalCheckoutId}`, { note: `Used on food order ${publicCheckoutNumber}` });
+      if (!taken.ok) {
+        return errorResponse('COINS_CHANGED', 'Your coin balance changed. Please review the cart and try again.', 409);
+      }
+    }
+    if (couponEval) {
+      const used = await redeemCoupon(env.DB, { coupon: couponEval.coupon, studentId, checkoutId: internalCheckoutId, amount: couponDiscountTotal });
+      if (!used) {
+        if (coinsToUse > 0) await creditCoins(env.DB, studentId, coinsToUse, 'order_refund', `redeem_refund_checkout:${internalCheckoutId}`, 'Coins returned: coupon no longer available').catch(() => {});
+        return errorResponse('CONFLICT', 'This coupon was just fully claimed. Remove it and try again.', 409);
+      }
+    }
+    const giveCoinsBack = async () => {
+      if (couponEval) await releaseCoupon(env.DB, internalCheckoutId);
+      if (coinsToUse > 0) await creditCoins(env.DB, studentId, coinsToUse, 'order_refund', `redeem_refund_checkout:${internalCheckoutId}`, 'Coins returned: order could not be placed').catch(() => {});
+    };
 
     // 6. Concurrency & Stock Reservation across all vendor groups
     const reservedItems = [];
@@ -1009,6 +1182,7 @@ export async function handleCreateFoodOrder(request, env, context) {
           WHERE id = ?
         `).bind(resItem.quantity, now, resItem.productId).run();
       }
+      await giveCoinsBack();
       return errorResponse('CONFLICT', `Item "${outOfStockItem.name}" is out of stock or does not have enough remaining portions.`, 409);
     }
 
@@ -1020,12 +1194,14 @@ export async function handleCreateFoodOrder(request, env, context) {
       INSERT INTO food_checkouts (
         id, checkout_number, student_id, student_name, student_phone,
         payment_method, payment_status, subtotal, grand_total,
-        idempotency_key, razorpay_order_id, order_count, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        idempotency_key, razorpay_order_id, order_count, created_at, updated_at,
+        coins_used, coin_discount
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).bind(
       internalCheckoutId, publicCheckoutNumber, studentId, verifiedStudentName, verifiedStudentPhone,
-      paymentMethod, initialPaymentStatus, checkoutSubtotal, checkoutGrandTotal,
-      idempotencyKey || null, razorpayOrderId, vendorGroups.length, now, now
+      paymentMethod, initialPaymentStatus, checkoutSubtotal, payableTotal,
+      idempotencyKey || null, razorpayOrderId, vendorGroups.length, now, now,
+      coinsToUse, coinDiscountTotal
     ));
 
     const createdOrders = [];
@@ -1034,7 +1210,7 @@ export async function handleCreateFoodOrder(request, env, context) {
     for (const group of vendorGroups) {
       const internalOrderId = `fo_${crypto.randomUUID().replace(/-/g, '')}`;
       const publicOrderNumber = await generateFoodOrderNumber(env.DB);
-      const tokenNumber = await generateCounterToken(env.DB);
+      const tokenNumber = await generateCounterToken(env.DB, group.vendorId);
 
       // Secure 6-digit random pickup code (Part 11)
       const pickupOtp = (100000 + (crypto.getRandomValues(new Uint32Array(1))[0] % 900000)).toString();
@@ -1047,15 +1223,15 @@ export async function handleCreateFoodOrder(request, env, context) {
           payment_status, order_status, subtotal, discount, grand_total,
           pickup_otp, pickup_qr_secret, idempotency_key, razorpay_order_id,
           checkout_id, checkout_number, created_at, updated_at,
-          pickup_slot_id, pickup_slot_label, pickup_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          pickup_slot_id, pickup_slot_label, pickup_at, coins_used, coin_discount, platform_fee, stall_coupon_cost
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).bind(
         internalOrderId, publicOrderNumber, tokenNumber, studentId, verifiedStudentName, verifiedStudentPhone,
         group.vendorId, group.vendorName, group.counterLocation, paymentMethod,
-        initialPaymentStatus, initialOrderStatus, group.subtotal, group.grandTotal,
+        initialPaymentStatus, initialOrderStatus, group.subtotal, group.discountTotal || 0, group.payableTotal,
         pickupOtp, pickupQrSecret, idempotencyKey ? `${idempotencyKey}_${group.vendorId}` : null, razorpayOrderId,
         internalCheckoutId, publicCheckoutNumber, now, now,
-        pickup.slotId, pickup.label, pickup.pickupAt
+        pickup.slotId, pickup.label, pickup.pickupAt, group.coinsUsed || 0, group.coinDiscount || 0, group.platformFee || 0, group.stallCouponCost || 0
       ));
 
       // Items for this vendor order
@@ -1100,7 +1276,9 @@ export async function handleCreateFoodOrder(request, env, context) {
         paymentStatus: initialPaymentStatus,
         orderStatus: initialOrderStatus,
         subtotal: group.subtotal,
-        grandTotal: group.grandTotal,
+        grandTotal: group.payableTotal,
+        coinsUsed: group.coinsUsed || 0,
+        coinDiscount: group.coinDiscount || 0,
         pickupOtp,
         pickupQrSecret,
         checkoutId: internalCheckoutId,
@@ -1114,13 +1292,23 @@ export async function handleCreateFoodOrder(request, env, context) {
       await env.DB.batch(statements);
       invalidateFoodProductsCache();
     } catch (batchErr) {
-      // Restore reserved stock if database batch fails
+      // Restore reserved stock (and coins) if database batch fails
+      await giveCoinsBack();
       for (const resItem of reservedItems) {
         await env.DB.prepare(`
           UPDATE food_menu_items 
           SET stock = stock + ?, is_available = CASE WHEN stock <= 0 THEN 1 ELSE is_available END, updated_at = ?
           WHERE id = ?
         `).bind(resItem.quantity, now, resItem.productId).run();
+      }
+      // Double tap: two identical requests raced and the other one already created this checkout. Give back that one
+      // (our own stock/coupon/coins were released above) instead of an error.
+      if (idempotencyKey && /idempotency_key/i.test(String(batchErr?.message))) {
+        const existing = await env.DB.prepare('SELECT * FROM food_checkouts WHERE idempotency_key = ? AND student_id = ?').bind(String(idempotencyKey).trim(), studentId).first();
+        if (existing) {
+          const childOrders = (await env.DB.prepare('SELECT * FROM food_orders WHERE checkout_id = ? ORDER BY created_at ASC').bind(existing.id).all()).results || [];
+          return successResponse({ checkout: existing, order: childOrders[0] || null, orders: childOrders, isDuplicate: true, message: 'Order already exists for this idempotency session.' });
+        }
       }
       throw batchErr;
     }
@@ -1134,13 +1322,18 @@ export async function handleCreateFoodOrder(request, env, context) {
       paymentMethod,
       paymentStatus: initialPaymentStatus,
       subtotal: checkoutSubtotal,
-      grandTotal: checkoutGrandTotal,
+      grandTotal: payableTotal,
+      coinsUsed: coinsToUse,
+      coinDiscount: coinDiscountTotal,
+      couponCode: couponEval ? couponEval.coupon.code : null,
+      couponDiscount: couponDiscountTotal,
       orderCount: createdOrders.length,
       createdAt: now,
       orders: createdOrders,
     };
 
     if (paymentMethod === 'CASH_AT_COUNTER' || paymentMethod === 'PAY_AT_COUNTER') {
+      notifyStaffOfNewOrders(env, createdOrders);
       sendUnifiedNotification(env, {
         studentId,
         title: 'Order Confirmed 🍔',
@@ -1199,7 +1392,7 @@ export async function handleVerifyFoodPayment(request, env, context) {
       if (!providerSignature || !providerPaymentId) {
         return errorResponse('BAD_REQUEST', 'Missing gateway signature or payment ID.', 400);
       }
-      const provider = new PaymentProvider(env);
+      const provider = new PaymentProvider(await foodPaymentEnv(env));
       const isValid = await provider.verifySignature(providerOrderId, providerPaymentId, providerSignature);
       if (!isValid) {
         // Only ever touch the caller's OWN still-unpaid orders for this gateway order
@@ -1225,6 +1418,7 @@ export async function handleVerifyFoodPayment(request, env, context) {
 
         const settled = await settleFoodPayment(env.DB, { checkoutId: checkout.id }, paymentId, 'payment_verified');
         const childOrders = { results: settled.orders };
+        notifyStaffOfNewOrders(env, settled.orders);
 
         sendUnifiedNotification(env, {
           studentId,
@@ -1294,6 +1488,7 @@ export async function handleVerifyFoodPayment(request, env, context) {
       console.warn('Food ticket issuance error (non-fatal):', tktErr?.message);
     }
 
+    notifyStaffOfNewOrders(env, settledSingle?.orders?.length ? settledSingle.orders : [order]);
     sendUnifiedNotification(env, {
       studentId,
       title: 'Payment Successful 🎉',
@@ -1932,6 +2127,7 @@ export async function handleVendorUpdateOrderStatus(request, env, context, order
     `).bind(fshId, order.id, currStatus, targetStatus, vendorId, body.reason || 'Kitchen stage transition', now));
 
     await env.DB.batch(stmts);
+    if (targetStatus === 'cancelled' && currStatus !== 'cancelled') await refundCoinsForOrder(env.DB, order.id);
 
     // Audit log
     await logVendorAudit(env.DB, vendorId, 'status_transition', {
@@ -2431,7 +2627,12 @@ export async function ensureVendorPlatformTables(db) {
       "ALTER TABLE food_vendors ADD COLUMN announcement TEXT",
       "ALTER TABLE food_vendors ADD COLUMN temporary_closure_reason TEXT",
       "ALTER TABLE food_vendors ADD COLUMN auto_accept_orders INTEGER DEFAULT 0",
-      "ALTER TABLE food_vendors ADD COLUMN pickup_tested INTEGER DEFAULT 1"
+      "ALTER TABLE food_vendors ADD COLUMN pickup_tested INTEGER DEFAULT 1",
+      "ALTER TABLE food_vendors ADD COLUMN event_scope TEXT",
+      "ALTER TABLE food_vendors ADD COLUMN stall_tagline TEXT",
+      "ALTER TABLE food_vendors ADD COLUMN stall_cuisine TEXT",
+      "ALTER TABLE food_vendors ADD COLUMN stall_sort INTEGER DEFAULT 0",
+      "ALTER TABLE food_vendors ADD COLUMN stall_code TEXT"
     ];
     for (const sql of vendorColumns) {
       try { await db.prepare(sql).run(); } catch {}

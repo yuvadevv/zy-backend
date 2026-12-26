@@ -122,52 +122,44 @@ export async function sendUnifiedNotification(env, {
   };
 }
 
+// A notification can have several helper rows for one student (recipient rows, a separate reads row, the
+// notification's own read_at). It counts as READ if ANY of them says so. Joining those tables and grouping
+// let the list and the unread badge disagree (list showed "read", badge kept counting) - so read-state is
+// always computed per notification with sub-queries, in one place, for the list, the filter, the badge and "read all".
+function notifScope(studentId) {
+  const readExpr = `COALESCE(
+      (SELECT MAX(r.read_at) FROM notification_recipients r WHERE r.notification_id = n.id AND r.user_id = ?),
+      (SELECT MAX(d.read_at) FROM notification_reads d WHERE d.notification_id = n.id AND d.user_id = ?),
+      n.read_at)`;
+  const visible = `(n.student_id = ? OR (n.audience_type = 'broadcast' AND n.status = 'sent')
+      OR EXISTS (SELECT 1 FROM notification_recipients v WHERE v.notification_id = n.id AND v.user_id = ?))`;
+  return { readExpr, visible, readBinds: [studentId, studentId], visBinds: [studentId, studentId] };
+}
+
 export async function getUnifiedNotifications(db, { studentId, page = 1, limit = 25, filter = 'all', category = 'all' }) {
   await ensureReadsTable(db);
   const offset = (page - 1) * limit;
+  const { readExpr, visible, readBinds, visBinds } = notifScope(studentId);
 
-  let baseQuery = `
-    FROM notifications n
-    LEFT JOIN notification_recipients nr ON nr.notification_id = n.id AND nr.user_id = ?
-    LEFT JOIN notification_reads nrd ON nrd.notification_id = n.id AND nrd.user_id = ?
-    WHERE (nr.user_id = ? OR n.student_id = ? OR (n.audience_type = 'broadcast' AND n.status = 'sent'))
-  `;
-  const countParams = [studentId, studentId, studentId, studentId];
-  const queryParams = [studentId, studentId, studentId, studentId];
+  let where = `WHERE ${visible}`;
+  const whereBinds = [...visBinds];
+  if (filter === 'unread') { where += ` AND ${readExpr} IS NULL`; whereBinds.push(...readBinds); }
+  if (category !== 'all') { where += ` AND (n.category = ? OR n.type = ?)`; whereBinds.push(category, category); }
 
-  if (filter === 'unread') {
-    baseQuery += ` AND (COALESCE(nr.read_at, nrd.read_at, n.read_at) IS NULL)`;
-  }
-  if (category !== 'all') {
-    baseQuery += ` AND (n.category = ? OR n.type = ?)`;
-    countParams.push(category, category);
-    queryParams.push(category, category);
-  }
-
-  const countQuery = `SELECT COUNT(DISTINCT n.id) as total ${baseQuery}`;
-  const totalRes = await db.prepare(countQuery).bind(...countParams).first();
+  const totalRes = await db.prepare(`SELECT COUNT(*) as total FROM notifications n ${where}`).bind(...whereBinds).first();
   const total = totalRes ? totalRes.total : 0;
 
-  const dataQuery = `
-    SELECT 
-      n.id,
-      n.title,
-      n.message,
+  const results = await db.prepare(`
+    SELECT n.id, n.title, n.message,
       COALESCE(n.category, n.type, 'general') as category,
       COALESCE(n.icon, 'Bell') as icon,
-      n.action_label,
-      n.action_url,
-      n.related_order_id,
-      COALESCE(nr.read_at, nrd.read_at, n.read_at) as read_at,
-      COALESCE(nr.created_at, n.created_at) as created_at
-    ${baseQuery}
-    GROUP BY n.id
+      n.action_label, n.action_url, n.related_order_id,
+      ${readExpr} as read_at,
+      COALESCE((SELECT MIN(r.created_at) FROM notification_recipients r WHERE r.notification_id = n.id AND r.user_id = ?), n.created_at) as created_at
+    FROM notifications n ${where}
     ORDER BY n.created_at DESC
     LIMIT ? OFFSET ?
-  `;
-  queryParams.push(limit, offset);
-
-  const results = await db.prepare(dataQuery).bind(...queryParams).all();
+  `).bind(...readBinds, studentId, ...whereBinds, limit, offset).all();
 
   return {
     notifications: results.results || [],
@@ -181,15 +173,8 @@ export async function getUnifiedNotifications(db, { studentId, page = 1, limit =
 export async function getUnreadNotificationCount(db, studentId) {
   try {
     await ensureReadsTable(db);
-    const result = await db.prepare(`
-      SELECT COUNT(DISTINCT n.id) as count
-      FROM notifications n
-      LEFT JOIN notification_recipients nr ON nr.notification_id = n.id AND nr.user_id = ?
-    LEFT JOIN notification_reads nrd ON nrd.notification_id = n.id AND nrd.user_id = ?
-      WHERE (nr.user_id = ? OR n.student_id = ? OR (n.audience_type = 'broadcast' AND n.status = 'sent'))
-        AND (COALESCE(nr.read_at, nrd.read_at, n.read_at) IS NULL)
-    `).bind(studentId, studentId, studentId, studentId).first();
-
+    const { readExpr, visible, readBinds, visBinds } = notifScope(studentId);
+    const result = await db.prepare(`SELECT COUNT(*) as count FROM notifications n WHERE ${visible} AND ${readExpr} IS NULL`).bind(...visBinds, ...readBinds).first();
     return result ? (result.count || 0) : 0;
   } catch (err) {
     console.error('getUnreadNotificationCount error:', err);
@@ -256,54 +241,16 @@ export async function markNotificationRead(db, { studentId, notificationId }) {
 export async function markAllNotificationsRead(db, studentId) {
   const now = Date.now();
   await ensureReadsTable(db);
-  try {
-    const unreadNotifs = await db.prepare(`
-      SELECT n.id 
-      FROM notifications n
-      LEFT JOIN notification_recipients nr ON nr.notification_id = n.id AND nr.user_id = ?
-    LEFT JOIN notification_reads nrd ON nrd.notification_id = n.id AND nrd.user_id = ?
-      WHERE (nr.user_id = ? OR n.student_id = ? OR (n.audience_type = 'broadcast' AND n.status = 'sent'))
-        AND (COALESCE(nr.read_at, nrd.read_at, n.read_at) IS NULL)
-    `).bind(studentId, studentId, studentId, studentId).all();
-
-    for (const notif of (unreadNotifs.results || [])) {
-      await recordRead(db, studentId, notif.id, now);
-      try {
-        await db.prepare(`
-          INSERT INTO notification_recipients (
-            id, notification_id, user_id, delivery_status, delivered_at, read_at, created_at, updated_at
-          ) VALUES (?, ?, ?, 'delivered', ?, ?, ?, ?)
-          ON CONFLICT(notification_id, user_id) DO UPDATE SET read_at = excluded.read_at, updated_at = excluded.updated_at
-        `).bind(`nr_${crypto.randomUUID().replace(/-/g, '')}`, notif.id, studentId, now, now, now, now).run();
-      } catch (nrSingleErr) {
-        const existing = await db.prepare(`
-          SELECT id FROM notification_recipients WHERE notification_id = ? AND user_id = ? LIMIT 1
-        `).bind(notif.id, studentId).first().catch(() => null);
-        if (existing?.id) {
-          await db.prepare(`
-            UPDATE notification_recipients SET read_at = ?, updated_at = ?
-            WHERE id = ?
-          `).bind(now, now, existing.id).run().catch(() => {});
-        } else {
-          await db.prepare(`
-            INSERT INTO notification_recipients (
-              id, notification_id, user_id, delivery_status, delivered_at, read_at, created_at, updated_at
-            ) VALUES (?, ?, ?, 'delivered', ?, ?, ?, ?)
-          `).bind(`nr_${crypto.randomUUID().replace(/-/g, '')}`, notif.id, studentId, now, now, now, now).run().catch(() => {});
-        }
-      }
-    }
-  } catch (bulkErr) {
-    await db.prepare(`
-      UPDATE notification_recipients SET read_at = ?, updated_at = ?
-      WHERE user_id = ? AND read_at IS NULL
-    `).bind(now, now, studentId).run();
-  }
-
+  // Three statements no matter how many notifications there are. (The old version did several queries PER
+  // notification: on a real database that is slow and runs into the per-request query limit, which left
+  // part of the inbox unread even though "Mark all read" looked successful.)
+  const { readExpr, visible, readBinds, visBinds } = notifScope(studentId);
   await db.prepare(`
-    UPDATE notifications SET read_at = ?, is_read = 1, updated_at = ?
-    WHERE student_id = ? AND read_at IS NULL
-  `).bind(now, now, studentId).run();
-
+    INSERT INTO notification_reads (notification_id, user_id, read_at)
+    SELECT n.id, ?, ? FROM notifications n WHERE ${visible} AND ${readExpr} IS NULL
+    ON CONFLICT(notification_id, user_id) DO UPDATE SET read_at = excluded.read_at
+  `).bind(studentId, now, ...visBinds, ...readBinds).run();
+  await db.prepare(`UPDATE notification_recipients SET read_at = ?, updated_at = ? WHERE user_id = ? AND read_at IS NULL`).bind(now, now, studentId).run().catch(() => {});
+  await db.prepare(`UPDATE notifications SET read_at = ?, is_read = 1, updated_at = ? WHERE student_id = ? AND read_at IS NULL`).bind(now, now, studentId).run().catch(() => {});
   return { success: true };
 }

@@ -8,12 +8,14 @@ import { documentsRouter } from './routes/documents.routes.js';
 import { manualsRouter } from './routes/manuals.routes.js';
 import { paymentsRouter } from './routes/payments.routes.js';
 import { kreyaRouter, kreyaAdminRouter } from './routes/kreya.routes.js';
+import { kreya27Router } from './routes/kreya27.routes.js';
 import { adminRouter } from './routes/admin.routes.js';
 import { vendorRouter } from './routes/vendor.routes.js';
 import { refundsRouter } from './routes/refunds.routes.js';
 import { notificationsRouter } from './routes/notifications.routes.js';
 import { customFilesRouter } from './routes/custom_files.routes.js';
 import { referralsRouter } from './routes/referrals.routes.js';
+import { coinsRouter } from './routes/coins.routes.js';
 import { foodRouter } from './routes/food.routes.js';
 import { ensureFoodTables } from './routes/food.js';
 import { errorResponse } from './utils/response.js';
@@ -49,6 +51,7 @@ app.use('/api/documents', documentsRouter);
 app.use('/api/manuals', manualsRouter);
 app.use('/api/payments', paymentsRouter);
 app.use('/api/kreya', kreyaRouter);
+app.use('/api/kreya27', kreya27Router);
 app.use('/api/admin/kreya', kreyaAdminRouter);
 app.use('/api/admin', adminRouter);
 app.use('/api/vendor', vendorRouter);
@@ -56,6 +59,7 @@ app.use('/api/refunds', refundsRouter);
 app.use('/api/notifications', notificationsRouter);
 app.use('/api/custom-files', customFilesRouter);
 app.use('/api/referrals', referralsRouter);
+app.use('/api/coins', coinsRouter);
 app.use('/api/food', foodRouter);
 
 let isInitialized = false;
@@ -158,7 +162,9 @@ export default {
         console.log('[STAGING] Skipping ensureDefaultBanners on cold start (database pre-migrated).');
       }
     } else {
-      await ensureDefaultBanners(env);
+      // One-time DB bootstrap (tables / default banners) is idempotent and the tables already exist in a migrated DB, so it must
+      // never hold up the first request of a cold start (it cost ~7s of white splash screen after idle).
+      ensureDefaultBanners(env).catch((e) => console.error('Background init failed:', e));
     }
 
     // 3. Route dispatch

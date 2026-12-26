@@ -1,4 +1,5 @@
 // backend/worker/src/services/referralService.js
+import { creditCoins, debitCoins, getCoinSettings, getCoinBalance, ensureCoinSchema } from './coinService.js';
 
 /**
  * Format a student's full name safely for public leaderboards
@@ -65,7 +66,11 @@ export async function getOrCreateReferralCode(db, studentId) {
  * Retrieves the authenticated student's referral statistics and code.
  */
 export async function getStudentReferralDetails(db, studentId, baseUrl = 'https://blintzy.com') {
+  await ensureCoinSchema(db);
   const code = await getOrCreateReferralCode(db, studentId);
+  const settings = await getCoinSettings(db);
+  const coinBalance = await getCoinBalance(db, studentId);
+  const earned = await db.prepare(`SELECT COALESCE(SUM(delta), 0) AS n FROM coin_ledger WHERE student_id = ? AND reason = 'referral_reward' AND delta > 0`).bind(studentId).first().catch(() => null);
 
   // Statistics
   const counts = await db.prepare(`
@@ -122,7 +127,17 @@ export async function getStudentReferralDetails(db, studentId, baseUrl = 'https:
       pending_qualification: pendingQualification,
       qualified_referrals: qualifiedCount,
       connector_rank: connectorRank,
-      qualified_rank: qualifiedRank
+      qualified_rank: qualifiedRank,
+      coins_earned_from_referrals: Number(earned?.n) || 0
+    },
+    coins: {
+      balance: coinBalance,
+      enabled: settings.coins_enabled,
+      coin_value_rupees: settings.coin_value_rupees,
+      reward_per_referral: settings.referral_reward_coins,
+      bonus_for_friend: settings.referral_bonus_coins,
+      max_percent_per_order: settings.coin_max_percent,
+      min_order_amount: settings.referral_min_order_amount
     }
   };
 }
@@ -166,6 +181,15 @@ export async function attributeReferral(db, referredStudentId, rawCode) {
     throw { status: 409, code: 'DUPLICATE_ATTRIBUTION', message: 'Student is already attributed to a referral.' };
   }
 
+  // A referral is only for brand-new users: anyone who already paid for an order cannot be "referred" afterwards.
+  const alreadyOrdered = await db.prepare(`
+    SELECT (SELECT COUNT(*) FROM food_orders WHERE student_id = ?1 AND payment_status = 'paid')
+         + (SELECT COUNT(*) FROM orders WHERE student_id = ?1 AND payment_status = 'paid') AS n
+  `).bind(referredStudentId).first().catch(() => null);
+  if (alreadyOrdered && Number(alreadyOrdered.n) > 0) {
+    throw { status: 409, code: 'ALREADY_ORDERED', message: 'Referral codes can only be used before your first order.' };
+  }
+
   const referralId = crypto.randomUUID();
   const now = Date.now();
 
@@ -184,18 +208,21 @@ export async function attributeReferral(db, referredStudentId, rawCode) {
 }
 
 /**
- * Idempotently qualifies a referral when the referred student completes an eligible paid order.
- * Requirement: Final eligible order value >= ₹1.0
+ * Idempotently qualifies a referral when the referred student completes their first eligible PAID order
+ * (print or food) and pays out BLINTZY Coins to both people.
+ *  kind 'print' -> orderRef is orders.internal_id ; kind 'food' -> orderRef is a food checkout / order id
+ * Requirement: paid order value >= referral_min_order_amount (admin setting, default Rs 1).
  */
-export async function processOrderReferralQualification(db, studentId, internalOrderId, finalOrderAmount) {
-  if (!studentId || !internalOrderId) return { qualified: false, reason: 'MISSING_PARAMS' };
-  
+export async function processOrderReferralQualification(db, studentId, orderRef, finalOrderAmount, { kind = 'print' } = {}) {
+  if (!studentId || !orderRef) return { qualified: false, reason: 'MISSING_PARAMS' };
+  await ensureCoinSchema(db);
+  const settings = await getCoinSettings(db);
+
   const amount = Number(finalOrderAmount) || 0;
-  if (amount < 1.0) {
+  if (amount < Math.max(settings.referral_min_order_amount, 0.01)) {
     return { qualified: false, reason: 'BELOW_MINIMUM_THRESHOLD' };
   }
 
-  // Find if this student has a pending referral
   const pendingRef = await db.prepare(
     "SELECT id, referrer_id FROM referrals WHERE referred_id = ? AND status = 'pending'"
   ).bind(studentId).first();
@@ -205,18 +232,34 @@ export async function processOrderReferralQualification(db, studentId, internalO
   }
 
   const now = Date.now();
+  const rewardOn = settings.coins_enabled;
+  const referrerCoins = rewardOn ? settings.referral_reward_coins : 0;
+  const refereeCoins = rewardOn ? settings.referral_bonus_coins : 0;
 
-  // Atomically update referral record to qualified exactly once
-  const updateResult = await db.prepare(`
-    UPDATE referrals 
-    SET status = 'qualified', qualifying_order_id = ?, qualified_at = ?, updated_at = ? 
+  // Claim the qualification exactly once (print orders keep their FK column, food orders use qualifying_ref)
+  const upd = await db.prepare(`
+    UPDATE referrals
+    SET status = 'qualified', qualifying_order_id = ?, qualifying_ref = ?, qualified_at = ?, updated_at = ?,
+        referrer_coins = ?, referee_coins = ?
     WHERE id = ? AND status = 'pending'
-  `).bind(internalOrderId, now, now, pendingRef.id).run();
+  `).bind(kind === 'print' ? orderRef : null, orderRef, now, now, referrerCoins, refereeCoins, pendingRef.id).run();
+  if (!upd.meta || upd.meta.changes !== 1) return { qualified: false, reason: 'ALREADY_QUALIFIED' };
+
+  const rewards = {};
+  try {
+    const a = await creditCoins(db, pendingRef.referrer_id, referrerCoins, 'referral_reward', `referral_reward:${pendingRef.id}`, 'A friend you referred placed their first order');
+    const b = await creditCoins(db, studentId, refereeCoins, 'referral_bonus', `referral_bonus:${pendingRef.id}`, 'Welcome bonus for joining with a referral');
+    rewards.referrer_coins = a.credited ? referrerCoins : 0;
+    rewards.referee_coins = b.credited ? refereeCoins : 0;
+  } catch (e) {
+    console.error('Referral coin payout failed (referral stays qualified, retry via admin adjust):', e);
+  }
 
   return {
     qualified: true,
     referral_id: pendingRef.id,
-    referrer_id: pendingRef.referrer_id
+    referrer_id: pendingRef.referrer_id,
+    ...rewards
   };
 }
 
@@ -262,9 +305,22 @@ export async function revertOrderReferralQualification(db, internalOrderId) {
     // Revert status to pending so qualified count updates accurately
     await db.prepare(`
       UPDATE referrals 
-      SET status = 'pending', qualifying_order_id = NULL, qualified_at = NULL, updated_at = ? 
+      SET status = 'pending', qualifying_order_id = NULL, qualifying_ref = NULL, qualified_at = NULL, updated_at = ?,
+          referrer_coins = 0, referee_coins = 0
       WHERE id = ?
     `).bind(now, qualifiedRef.id).run();
+
+    // Take back the coins that were paid out for this (now cancelled) order
+    try {
+      const full = await db.prepare('SELECT referrer_id, referred_id FROM referrals WHERE id = ?').bind(qualifiedRef.id).first();
+      const rr = await db.prepare("SELECT delta FROM coin_ledger WHERE ref_key = ?").bind(`referral_reward:${qualifiedRef.id}`).first();
+      const rb = await db.prepare("SELECT delta FROM coin_ledger WHERE ref_key = ?").bind(`referral_bonus:${qualifiedRef.id}`).first();
+      const stamp = Date.now();
+      if (full && rr?.delta > 0) await debitCoins(db, full.referrer_id, rr.delta, 'referral_reversal', `referral_reversal_r:${qualifiedRef.id}:${stamp}`, { allowPartial: true, note: 'Referral order was cancelled' });
+      if (full && rb?.delta > 0) await debitCoins(db, full.referred_id, rb.delta, 'referral_reversal', `referral_reversal_b:${qualifiedRef.id}:${stamp}`, { allowPartial: true, note: 'Referral order was cancelled' });
+      // allow the same referral to pay out again if the friend later orders
+      await db.prepare("UPDATE coin_ledger SET ref_key = ref_key || ':void' WHERE ref_key IN (?, ?)").bind(`referral_reward:${qualifiedRef.id}`, `referral_bonus:${qualifiedRef.id}`).run();
+    } catch (e) { console.warn('Referral coin clawback failed (non-fatal):', e?.message); }
 
     return { reversed: true, referral_id: qualifiedRef.id };
   }
@@ -277,6 +333,7 @@ export async function revertOrderReferralQualification(db, internalOrderId) {
  */
 export async function getReferralLeaderboard(db, type = 'connectors', limit = 50) {
   const safeLimit = Math.min(Math.max(Number(limit) || 50, 1), 100);
+  await ensureCoinSchema(db);
 
   if (type === 'qualified') {
     const rows = await db.prepare(`
@@ -285,6 +342,7 @@ export async function getReferralLeaderboard(db, type = 'connectors', limit = 50
         s.name as student_name,
         c.name as college_name,
         b.name as branch_name,
+        s.user_type as user_type,
         COUNT(r.id) as score,
         MIN(r.qualified_at) as first_achievement_at
       FROM referrals r
@@ -292,7 +350,7 @@ export async function getReferralLeaderboard(db, type = 'connectors', limit = 50
       LEFT JOIN colleges c ON s.college_id = c.id
       LEFT JOIN branches b ON s.branch_id = b.id
       WHERE r.status = 'qualified'
-      GROUP BY s.id, s.name, c.name, b.name
+      GROUP BY s.id, s.name, c.name, b.name, s.user_type
       ORDER BY score DESC, first_achievement_at ASC, s.name ASC
       LIMIT ?
     `).bind(safeLimit).all();
@@ -302,7 +360,8 @@ export async function getReferralLeaderboard(db, type = 'connectors', limit = 50
       student_id: row.student_id,
       display_name: formatPublicDisplayName(row.student_name),
       college: row.college_name || 'Campus',
-      branch: row.branch_name || 'Student',
+      branch: row.user_type === 'faculty' ? `Faculty${row.branch_name ? ' · ' + row.branch_name : ''}` : (row.branch_name || 'Student'),
+      is_faculty: row.user_type === 'faculty',
       count: Number(row.score) || 0,
       achieved_at: row.first_achievement_at
     }));
@@ -317,6 +376,7 @@ export async function getReferralLeaderboard(db, type = 'connectors', limit = 50
       s.name as student_name,
       c.name as college_name,
       b.name as branch_name,
+      s.user_type as user_type,
       COUNT(r.id) as score,
       MIN(r.created_at) as first_achievement_at
     FROM referrals r
@@ -324,7 +384,7 @@ export async function getReferralLeaderboard(db, type = 'connectors', limit = 50
     LEFT JOIN colleges c ON s.college_id = c.id
     LEFT JOIN branches b ON s.branch_id = b.id
     WHERE r.status != 'reversed'
-    GROUP BY s.id, s.name, c.name, b.name
+    GROUP BY s.id, s.name, c.name, b.name, s.user_type
     ORDER BY score DESC, first_achievement_at ASC, s.name ASC
     LIMIT ?
   `).bind(safeLimit).all();
@@ -334,7 +394,8 @@ export async function getReferralLeaderboard(db, type = 'connectors', limit = 50
     student_id: row.student_id,
     display_name: formatPublicDisplayName(row.student_name),
     college: row.college_name || 'Campus',
-    branch: row.branch_name || 'Student',
+    branch: row.user_type === 'faculty' ? `Faculty${row.branch_name ? ' · ' + row.branch_name : ''}` : (row.branch_name || 'Student'),
+    is_faculty: row.user_type === 'faculty',
     count: Number(row.score) || 0,
     achieved_at: row.first_achievement_at
   }));

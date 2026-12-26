@@ -3,6 +3,7 @@ import { ensureFoodTables, invalidateFoodProductsCache, getItemRatingMap } from 
 import { sendUnifiedNotification } from '../../services/notificationService.js';
 import { ensurePickupSlotSchema } from '../../services/foodPickupSlots.js';
 import { getFoodVendorScope } from '../../middleware/adminAuth.js';
+import { refundCoinsForOrder } from '../../services/coinService.js';
 
 // Counter-scoped staff: SQL fragment + params restricting a vendor_id column to their counters
 function scopeSql(context, column = 'vendor_id') {
@@ -528,6 +529,7 @@ export async function handleAdminCancelFoodOrder(request, env, context, orderId)
     );
 
     await env.DB.batch(statements);
+    await refundCoinsForOrder(env.DB, orderId);
     invalidateFoodProductsCache();
 
     await logAdminFoodAudit(

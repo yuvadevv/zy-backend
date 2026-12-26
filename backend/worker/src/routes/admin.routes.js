@@ -2,8 +2,13 @@ import { invalidateFoodProductsCache, ensureMenuSortColumn, getDishSalesMap } fr
 import { ensurePickupSlotSchema, listAdminSlots, validateSlotInput } from '../services/foodPickupSlots.js';
 import { ensureFoodUpiTables } from '../services/foodSchemaService.js';
 import { Router } from '../core/Router.js';
+import {
+  handleAdminKreyaOverview, handleAdminKreyaCreateStall, handleAdminKreyaUpdateStall, handleAdminKreyaSetOrdering,
+  handleAdminKreyaOrders, handleAdminKreyaExport, handleAdminKreyaLeaderboard, handleAdminKreyaGetConfig, handleAdminKreyaSaveConfig
+} from './kreya27.js';
 import { listFoodUtrPayments, reviewFoodUtrPayment } from '../services/foodUpiService.js';
 import { successResponse, errorResponse } from '../utils/response.js';
+import { handleListFoodCouponsAdmin, handleCreateFoodCoupon, handlePatchFoodCoupon, handleDeleteFoodCoupon } from './admin/foodCoupons.js';
 import { verifyAdminAuth, requirePermission, requireFoodTab, getFoodVendorScope } from '../middleware/adminAuth.js';
 import {
   handleAdminGetOrders,
@@ -62,7 +67,9 @@ import {
   handlePatchRepresentativeStatus, handleDeleteRepresentative, handleResetRepresentativePassword,
   handleGetRepresentativeScopes, handlePostRepresentativeScope, handleDeleteRepresentativeScope
 } from './admin/representatives.js';
-import { handleAdminGetReferrals, handleAdminGetReferralStats } from './admin/referrals.js';
+import { handleMoneySummary, handleMoneyOrders, handleMoneyPayouts, handleCreatePayout, handleVoidPayout, handleSetPlatformFee } from './admin/foodMoney.js';
+import { handleGetFoodPaymentAccount, handlePutFoodPaymentAccount, handleTestFoodPaymentAccount, handleDeleteFoodPaymentAccount } from './admin/foodPaymentAccount.js';
+import { handleAdminGetReferrals, handleAdminGetReferralStats, handleAdminGetCoins, handleAdminUpdateCoinSettings, handleAdminAdjustCoins } from './admin/referrals.js';
 import {
   handleAdminGetFoodOverview,
   handleAdminGetFoodVendors,
@@ -132,6 +139,14 @@ const fperm = (tabs) => async (request, env, context) => {
 };
 
 // Dashboard & Analytics
+adminRouter.post('/push/register', async (req, env, ctx) => {
+  try {
+    const { token, deviceInfo, unregister } = await req.json();
+    const { registerStaffToken, unregisterStaffToken } = await import('../services/staffPushService.js');
+    if (unregister) await unregisterStaffToken(env, ctx.admin.id, token); else await registerStaffToken(env, ctx.admin.id, token, deviceInfo);
+    return successResponse({ ok: true });
+  } catch (e) { return errorResponse('BAD_REQUEST', e.message || 'Could not register this device', 400); }
+});
 adminRouter.get('/me', async (req, env, ctx) => {
   // Returns the authenticated admin's profile including role, permissions, and scopes
   const { successResponse } = await import('../utils/response.js');
@@ -294,6 +309,10 @@ import {
 adminRouter.get('/payment-gateway/status', perm('payments.view'), handleAdminGetPaymentGatewayStatus);
 adminRouter.patch('/payment-gateway', perm('payments.edit'), handleAdminPatchPaymentGateway);
 adminRouter.post('/payment-gateway/test', perm('payments.edit'), handleAdminTestPaymentGateway);
+adminRouter.get('/payment-gateway/food', perm('payments.view'), handleGetFoodPaymentAccount);
+adminRouter.put('/payment-gateway/food', perm('payments.edit'), handlePutFoodPaymentAccount);
+adminRouter.post('/payment-gateway/food/test', perm('payments.edit'), handleTestFoodPaymentAccount);
+adminRouter.delete('/payment-gateway/food', perm('payments.edit'), handleDeleteFoodPaymentAccount);
 adminRouter.get('/payments', perm('payments.view'), handleAdminGetPayments);
 
 // Revenue
@@ -324,6 +343,9 @@ adminRouter.post('/vendors', perm('vendors.edit'), handleAdminPostVendor);
 // Audit & Content & Exports
 adminRouter.get('/referrals', perm('users.view'), handleAdminGetReferrals);
 adminRouter.get('/referrals/stats', perm('analytics.view'), handleAdminGetReferralStats);
+adminRouter.get('/referrals/coins', perm('users.view'), handleAdminGetCoins);
+adminRouter.put('/referrals/coins/settings', perm('settings.manage'), handleAdminUpdateCoinSettings);
+adminRouter.post('/referrals/coins/adjust', perm('settings.manage'), handleAdminAdjustCoins);
 adminRouter.get('/audit', perm('audit.view'), handleAdminGetAuditLogs);
 adminRouter.get('/collections', perm('audit.view'), handleAdminGetCollections);
 adminRouter.get('/content', perm('content.view'), handleAdminGetContent);
@@ -471,9 +493,10 @@ adminRouter.get('/food/menu-items', fperm(['inventory','vendors']), async (req, 
   try {
     const scope = getFoodVendorScope(ctx.admin);
     await ensureMenuSortColumn(env.DB);
+    await ensureComboColumn(env.DB);
     const sales = await getDishSalesMap(env.DB).catch(() => ({}));
     const { results } = await env.DB.prepare(
-      `SELECT id, vendor_id, name, category_id, price, stock, is_available, sort_order FROM food_menu_items ${scope ? `WHERE vendor_id IN (${scope.map(() => '?').join(',')})` : ''} ORDER BY name ASC`
+      `SELECT id, vendor_id, name, description, dietary, image, category_id, price, stock, is_available, sort_order, combo_items FROM food_menu_items ${scope ? `WHERE vendor_id IN (${scope.map(() => '?').join(',')})` : ''} ORDER BY name ASC`
     ).bind(...(scope || [])).all();
     return successResponse({ items: (results || []).map((r) => ({ ...r, sold_30d: sales[r.id] || 0 })) });
   } catch (err) {
@@ -590,11 +613,12 @@ adminRouter.patch('/food/menu-items/:itemId/vendor', fperm('vendors'), async (re
   }
 });
 const FOOD_DIETARY = ['veg', 'non-veg', 'egg'];
-const FOOD_CATEGORIES = ['biryani', 'fried-rice', 'noodles', 'starters', 'pizza', 'sides'];
+import { ensureComboColumn, validateComboItems, parseComboItems } from '../services/foodComboService.js';
+const FOOD_CATEGORIES = ['biryani', 'fried-rice', 'noodles', 'starters', 'pizza', 'sides', 'snacks', 'beverages', 'desserts', 'chaat', 'rolls', 'burgers', 'south-indian', 'chinese', 'ice-cream', 'meals', 'fast-food', 'sweets'];
 adminRouter.patch('/food/menu-items/:itemId', fperm(['inventory','vendors']), async (req, env, ctx) => {
   try {
     const itemId = req.params.itemId;
-    const { name, description, price, category_id, vendorId, stock, is_available, dietary } = await req.json();
+    const { name, description, price, category_id, vendorId, stock, is_available, dietary, image, comboItems } = await req.json();
     const before = await env.DB.prepare('SELECT vendor_id, stock FROM food_menu_items WHERE id = ?').bind(itemId).first();
     const scope = getFoodVendorScope(ctx.admin);
     if (scope) {
@@ -619,7 +643,15 @@ adminRouter.patch('/food/menu-items/:itemId', fperm(['inventory','vendors']), as
       if (isNaN(numPrice) || numPrice < 1 || numPrice > 5000) return errorResponse('BAD_REQUEST', 'Price must be between 1 and 5000', 400);
       updates.push('price = ?'); params.push(numPrice);
     }
-    if (category_id !== undefined) { updates.push('category_id = ?'); params.push(category_id); }
+    if (category_id !== undefined) {
+      if (category_id && !FOOD_CATEGORIES.includes(category_id)) return errorResponse('BAD_REQUEST', 'Pick a valid category', 400);
+      updates.push('category_id = ?'); params.push(category_id);
+    }
+    if (image !== undefined) {
+      const img = image ? String(image).trim() : '';
+      if (img && !/^(https?:\/\/|\/)/.test(img)) return errorResponse('BAD_REQUEST', 'Invalid image link', 400);
+      updates.push('image = ?'); params.push(img || null);
+    }
     if (vendorId !== undefined) {
       const v = await env.DB.prepare('SELECT id FROM food_vendors WHERE id = ?').bind(vendorId).first();
       if (!v) return errorResponse('NOT_FOUND', 'Vendor not found', 404);
@@ -631,6 +663,17 @@ adminRouter.patch('/food/menu-items/:itemId', fperm(['inventory','vendors']), as
       updates.push('stock = ?'); params.push(numStock);
     }
     if (is_available !== undefined) { updates.push('is_available = ?'); params.push(is_available ? 1 : 0); }
+    if (comboItems !== undefined) {
+      await ensureComboColumn(env.DB);
+      if (!Array.isArray(comboItems) || comboItems.length === 0) { updates.push('combo_items = ?'); params.push(null); }
+      else {
+        const own = await env.DB.prepare('SELECT vendor_id FROM food_menu_items WHERE id = ?').bind(itemId).first();
+        const combo = await validateComboItems(env.DB, vendorId || own?.vendor_id, comboItems, itemId);
+        if (combo.error) return errorResponse('BAD_REQUEST', combo.error, 400);
+        updates.push('combo_items = ?'); params.push(JSON.stringify(combo.items));
+        if (dietary === undefined) { updates.push('dietary = ?'); params.push(combo.dietary); }
+      }
+    }
     if (updates.length === 0) return errorResponse('BAD_REQUEST', 'No fields to update', 400);
     updates.push('updated_at = ?');
     params.push(Date.now(), itemId);
@@ -649,9 +692,51 @@ adminRouter.patch('/food/menu-items/:itemId', fperm(['inventory','vendors']), as
   }
 });
 
+adminRouter.delete('/food/menu-items/:itemId', fperm(['inventory','vendors']), async (req, env, ctx) => {
+  try {
+    const row = await env.DB.prepare('SELECT id, vendor_id, name FROM food_menu_items WHERE id = ?').bind(req.params.itemId).first();
+    const scope = getFoodVendorScope(ctx.admin);
+    if (!row || (scope && !scope.includes(row.vendor_id))) return errorResponse('NOT_FOUND', 'Menu item not found', 404);
+    await ensureComboColumn(env.DB);
+    const inCombo = ((await env.DB.prepare('SELECT name, combo_items FROM food_menu_items WHERE vendor_id = ? AND combo_items IS NOT NULL').bind(row.vendor_id).all()).results || [])
+      .find((c) => parseComboItems(c.combo_items).some((x) => x.id === row.id));
+    if (inCombo) return errorResponse('CONFLICT', `"${row.name}" is part of the combo "${inCombo.name}". Remove it from the combo (or delete the combo) first.`, 409);
+    await env.DB.prepare('DELETE FROM food_menu_items WHERE id = ?').bind(row.id).run();
+    invalidateFoodProductsCache();
+    await logAdminFoodAudit(env.DB, ctx.admin, 'food_menu_item_deleted', 'menu_item', row.id, { name: row.name, vendorId: row.vendor_id });
+    return successResponse({ deleted: true, id: row.id });
+  } catch (err) {
+    return errorResponse('SERVER_ERROR', err.message || 'Failed to delete dish', 500);
+  }
+});
+// Food money (stall earnings, BLINTZY share, payouts). Staff are limited to their own stalls inside the handlers.
+adminRouter.get('/food/money/summary', fperm('*'), handleMoneySummary);
+adminRouter.get('/food/money/orders', fperm('*'), handleMoneyOrders);
+adminRouter.get('/food/money/payouts', fperm('*'), handleMoneyPayouts);
+adminRouter.post('/food/money/payouts', fperm('*'), handleCreatePayout);
+adminRouter.post('/food/money/payouts/:id/void', fperm('*'), (req, env, ctx) => handleVoidPayout(req, env, ctx, req.params.id));
+adminRouter.put('/food/money/fee', fperm('*'), handleSetPlatformFee);
+adminRouter.get('/food/coupons', fperm(['inventory','vendors']), handleListFoodCouponsAdmin);
+adminRouter.post('/food/coupons', fperm(['inventory','vendors']), handleCreateFoodCoupon);
+adminRouter.patch('/food/coupons/:id', fperm(['inventory','vendors']), (req, env, ctx) => handlePatchFoodCoupon(req, env, ctx, req.params.id));
+adminRouter.delete('/food/coupons/:id', fperm(['inventory','vendors']), (req, env, ctx) => handleDeleteFoodCoupon(req, env, ctx, req.params.id));
+adminRouter.post('/food/upload-image', fperm(['inventory','vendors']), async (req, env, ctx) => {
+  try {
+    const { dataUrl } = await req.json();
+    const m = /^data:(image\/(?:webp|jpeg|png));base64,([A-Za-z0-9+/=]+)$/.exec(String(dataUrl || ''));
+    if (!m) return errorResponse('BAD_REQUEST', 'Send a WebP, JPEG or PNG image', 400);
+    if (m[2].length > 420000) return errorResponse('BAD_REQUEST', 'Image is too large (max ~300 KB after compression)', 413);
+    await env.DB.prepare('CREATE TABLE IF NOT EXISTS food_images (id TEXT PRIMARY KEY, mime TEXT NOT NULL, data TEXT NOT NULL, uploaded_by TEXT, created_at INTEGER NOT NULL)').run();
+    const id = `img_${crypto.randomUUID().replace(/-/g, '')}`;
+    await env.DB.prepare('INSERT INTO food_images (id, mime, data, uploaded_by, created_at) VALUES (?, ?, ?, ?, ?)').bind(id, m[1], m[2], ctx.admin.id, Date.now()).run();
+    return successResponse({ url: `${new URL(req.url).origin}/api/food/img/${id}` }, 201);
+  } catch (err) {
+    return errorResponse('SERVER_ERROR', err.message || 'Upload failed', 500);
+  }
+});
 adminRouter.post('/food/menu-items', fperm(['inventory','vendors']), async (req, env, ctx) => {
   try {
-    const { vendorId, name: rawName, description, price, category_id, stock, is_available, image, dietary } = await req.json();
+    const { vendorId, name: rawName, description, price, category_id, stock, is_available, image, dietary, comboItems } = await req.json();
     const name = String(rawName || '').trim();
     if (!vendorId || !name) return errorResponse('BAD_REQUEST', 'vendorId and name are required', 400);
     if (name.length < 2 || name.length > 60) return errorResponse('BAD_REQUEST', 'Dish name must be 2 to 60 characters', 400);
@@ -670,10 +755,16 @@ adminRouter.post('/food/menu-items', fperm(['inventory','vendors']), async (req,
     if (dup) return errorResponse('CONFLICT', 'This counter already has a dish with that name', 409);
     const id = `fmi_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
     const now = Date.now();
+    await ensureComboColumn(env.DB);
+    let combo = null;
+    if (Array.isArray(comboItems) && comboItems.length) {
+      combo = await validateComboItems(env.DB, vendorId, comboItems);
+      if (combo.error) return errorResponse('BAD_REQUEST', combo.error, 400);
+    }
     await env.DB.prepare(`
-      INSERT INTO food_menu_items (id, vendor_id, name, description, price, category_id, dietary, stock, is_available, image, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).bind(id, vendorId, name, description || '', numPrice, category_id || 'sides', diet, numStock, is_available === false ? 0 : 1, image || null, now, now).run();
+      INSERT INTO food_menu_items (id, vendor_id, name, description, price, category_id, dietary, stock, is_available, image, combo_items, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).bind(id, vendorId, name, description || '', numPrice, category_id || 'sides', combo ? combo.dietary : diet, numStock, is_available === false ? 0 : 1, image || null, combo ? JSON.stringify(combo.items) : null, now, now).run();
     const item = await env.DB.prepare('SELECT * FROM food_menu_items WHERE id = ?').bind(id).first();
     invalidateFoodProductsCache();
     await logAdminFoodAudit(env.DB, ctx.admin, 'food_menu_item_created', 'menu_item', id, { name, vendorId, price: numPrice });
@@ -822,6 +913,17 @@ adminRouter.delete('/food/staff/:id', perm('admins.manage'), async (req, env, ct
     return errorResponse('SERVER_ERROR', 'Failed to delete food staff account', 500);
   }
 });
+
+// ---- KREYA'27 fest hub (owner / 'kreya' permission). Stalls are food counters flagged event_scope='kreya27'. ----
+adminRouter.get('/kreya27/overview', perm('kreya'), handleAdminKreyaOverview);
+adminRouter.post('/kreya27/stalls', perm('kreya'), handleAdminKreyaCreateStall);
+adminRouter.patch('/kreya27/stalls/:id', perm('kreya'), (req, env, ctx) => handleAdminKreyaUpdateStall(req, env, ctx, req.params.id));
+adminRouter.post('/kreya27/ordering', perm('kreya'), handleAdminKreyaSetOrdering);
+adminRouter.get('/kreya27/orders', perm('kreya'), handleAdminKreyaOrders);
+adminRouter.get('/kreya27/export', perm('kreya'), handleAdminKreyaExport);
+adminRouter.get('/kreya27/leaderboard', perm('kreya'), handleAdminKreyaLeaderboard);
+adminRouter.get('/kreya27/config', perm('kreya'), handleAdminKreyaGetConfig);
+adminRouter.put('/kreya27/config', perm('kreya'), handleAdminKreyaSaveConfig);
 
 // Ratings & reviews overview (Food Hub -> Ratings tab)
 adminRouter.get('/food/ratings', fperm('ratings'), async (req, env, ctx) => {

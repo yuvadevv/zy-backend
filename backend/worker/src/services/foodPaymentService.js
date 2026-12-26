@@ -8,6 +8,9 @@
  *                                         (stock is re-reserved when available, otherwise the counter simply
  *                                          prepares it from what it has; stock never goes below 0).
  */
+import { refundCoinsForOrder, reclaimCoinsForOrder } from './coinService.js';
+import { processOrderReferralQualification } from './referralService.js';
+
 export const FOOD_PAYMENT_EXPIRY_MS = 30 * 60 * 1000; // unpaid online orders expire after 30 minutes
 
 /** Best-effort stock reservation: takes what is available, never goes below 0. Returns true if fully reserved. */
@@ -57,6 +60,7 @@ export async function settleFoodPayment(db, target, paymentId, actor = 'payment_
     const revived = o.order_status === 'cancelled';
     let note = 'Online UPI Payment Confirmed';
     if (revived) {
+      await reclaimCoinsForOrder(db, o);
       const itemsRes = await db.prepare(`SELECT product_id, quantity FROM food_order_items WHERE order_id = ?`).bind(o.id).all();
       const full = await reserveStock(db, itemsRes.results || [], now);
       note = full
@@ -79,6 +83,15 @@ export async function settleFoodPayment(db, target, paymentId, actor = 'payment_
   const fresh = target.checkoutId
     ? await db.prepare(`SELECT * FROM food_orders WHERE checkout_id = ?`).bind(target.checkoutId).all()
     : await db.prepare(`SELECT * FROM food_orders WHERE id = ?`).bind(target.orderId).all();
+
+  // Referral: the friend's first paid order qualifies the referral and pays out coins (never blocks the payment)
+  try {
+    const paid = (fresh.results || []).filter((x) => x.payment_status === 'paid');
+    if (paid.length) {
+      const amount = paid.reduce((n, x) => n + (Number(x.grand_total) || 0), 0);
+      await processOrderReferralQualification(db, paid[0].student_id, target.checkoutId || target.orderId, amount, { kind: 'food' });
+    }
+  } catch (e) { console.warn('Food referral qualification skipped:', e?.message); }
   return { orders: fresh.results || [], alreadyPaid: false };
 }
 
@@ -95,6 +108,7 @@ export async function cancelFailedPaymentForStudent(db, studentId, providerOrder
       db.prepare(`UPDATE food_menu_items SET stock = stock + ?, is_available = CASE WHEN stock <= 0 THEN 1 ELSE is_available END, updated_at = ? WHERE id = ?`).bind(it.quantity, now, it.product_id));
     stmts.push(db.prepare(`UPDATE food_orders SET payment_status = 'failed', order_status = 'cancelled', updated_at = ? WHERE id = ?`).bind(now, o.id));
     await db.batch(stmts).catch(() => {});
+    await refundCoinsForOrder(db, o.id);
   }
 }
 
@@ -125,6 +139,7 @@ export async function expireStalePendingFoodOrders(db, { limit = 50 } = {}) {
     if (!claim.meta || claim.meta.changes !== 1) continue; // someone else paid / expired it
     await restoreStock(db, o.id, now);
     await historyStmt(db, o.id, 'payment_pending', 'cancelled', 'expiry_job', 'Payment not completed within 30 minutes', now).run().catch(() => {});
+    await refundCoinsForOrder(db, o.id);
     expired++;
   }
   return { expired };
@@ -163,6 +178,7 @@ export async function cancelFoodOrderByStudent(db, studentId, orderRef) {
   }
 
   await restoreStock(db, order.id, now);
+  await refundCoinsForOrder(db, order.id);
   await historyStmt(db, order.id, order.order_status, 'cancelled', studentId, 'Cancelled by student', now).run().catch(() => {});
 
   const fresh = await db.prepare(`SELECT * FROM food_orders WHERE id = ?`).bind(order.id).first();

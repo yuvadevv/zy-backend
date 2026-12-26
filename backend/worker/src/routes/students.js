@@ -1,11 +1,21 @@
-import { getStudentByUserId, upsertStudent } from '../services/studentService.js';
+import { getStudentByUserId, upsertStudent, relinkStudentByEmail, FACULTY } from '../services/studentService.js';
 import { successResponse, errorResponse } from '../utils/response.js';
 
 export async function handleGetMe(request, env, context) {
   const userId = context.user.id;
   
   try {
-    const student = await getStudentByUserId(env.DB, userId);
+    let student = await getStudentByUserId(env.DB, userId);
+
+    // Same person signing in with a different login method (same verified email): reuse the profile they already have.
+    if (!student && context.user?.email) {
+      try {
+        const moved = await relinkStudentByEmail(env.DB, userId, context.user.email);
+        if (moved) student = await getStudentByUserId(env.DB, userId);
+      } catch (linkErr) {
+        console.warn('Account relink skipped:', linkErr?.message);
+      }
+    }
     
     if (!student) {
       // For new Google users who haven't completed their academic profile yet
@@ -60,7 +70,17 @@ export async function handlePutMe(request, env, context) {
     const body = await request.json();
     
     // Fetch existing student to support partial updates
-    const existing = await getStudentByUserId(env.DB, userId);
+    let existing = await getStudentByUserId(env.DB, userId);
+    if (!existing && context.user?.email) {
+      try {
+        if (await relinkStudentByEmail(env.DB, userId, context.user.email)) existing = await getStudentByUserId(env.DB, userId);
+      } catch (linkErr) { console.warn('Account relink skipped:', linkErr?.message); }
+    }
+    const wasIncomplete = !existing || !existing.academic_profile_completed;
+    const userType = body.user_type !== undefined
+      ? (body.user_type === FACULTY ? FACULTY : 'student')
+      : (existing?.user_type === FACULTY ? FACULTY : 'student');
+    const isFaculty = userType === FACULTY;
     
     const parseOptional = (val, existingVal) => {
       const v = val !== undefined ? val : existingVal;
@@ -88,10 +108,11 @@ export async function handlePutMe(request, env, context) {
       avatar_url: studentAvatar,
       college_id: body.college_id !== undefined ? body.college_id : (existing?.college_id || 'COL-001'),
       branch_id: body.branch_id !== undefined ? body.branch_id : existing?.branch_id,
-      study_year_id: body.study_year_id !== undefined ? body.study_year_id : existing?.year,
-      semester_id: body.semester_id !== undefined ? body.semester_id : (existing?.semester || 's_1'),
-      section: parseOptional(body.section, existing?.section),
-      block_id: parseOptional(body.block_id, existing?.block_id)
+      study_year_id: isFaculty ? 'faculty' : (body.study_year_id !== undefined ? body.study_year_id : existing?.year),
+      semester_id: isFaculty ? 'faculty' : (body.semester_id !== undefined ? body.semester_id : (existing?.semester || 's_1')),
+      section: isFaculty ? null : parseOptional(body.section, existing?.section),
+      block_id: parseOptional(body.block_id, existing?.block_id),
+      user_type: userType
     };
     
     // Format checks on anything the student just typed
@@ -115,7 +136,7 @@ export async function handlePutMe(request, env, context) {
     // Validate required fields for academic profile completion
     const requiredFields = [
       { key: 'name', label: 'Full Name' },
-      { key: 'roll_number', label: 'Roll Number' },
+      { key: 'roll_number', label: isFaculty ? 'Employee / ID number' : 'Roll Number' },
       { key: 'phone', label: 'Mobile Number' },
       { key: 'college_id', label: 'College' },
       { key: 'branch_id', label: 'Branch / Department' },
@@ -125,18 +146,32 @@ export async function handlePutMe(request, env, context) {
     ];
 
     for (const field of requiredFields) {
+      if (isFaculty && ['study_year_id', 'section'].includes(field.key)) continue;
       if (!studentData[field.key] || !String(studentData[field.key]).trim()) {
         return errorResponse('BAD_REQUEST', `Missing required field: ${field.label}`, 400);
       }
     }
     
-    const student = await upsertStudent(env.DB, studentData);
-    return successResponse({ student }, 200);
+    const student = await upsertStudent(env.DB, studentData, { authEmail: context.user?.email });
+
+    // Referral code typed / carried over from the invite link: applied once, while the profile is first completed.
+    let referral = null;
+    const refCode = body.referral_code ? String(body.referral_code).trim().toUpperCase() : '';
+    if (refCode && wasIncomplete) {
+      try {
+        const { attributeReferral } = await import('../services/referralService.js');
+        await attributeReferral(env.DB, userId, refCode);
+        referral = { status: 'applied', code: refCode };
+      } catch (refErr) {
+        referral = { status: 'rejected', code: refCode, reason: refErr?.code || 'ERROR', message: refErr?.message || 'Referral code could not be applied.' };
+      }
+    }
+    return successResponse({ student, referral }, 200);
     
   } catch (error) {
     console.error('D1 Upsert error full message:', error.message || error);
-    if (error.code === 'ROLL_NUMBER_DUPLICATE' || error.message?.includes('already registered by another student')) {
-      return errorResponse('CONFLICT', 'This roll number is already registered by another student. Please check your roll number.', 409);
+    if (error.code === 'ROLL_NUMBER_DUPLICATE' || error.code === 'PHONE_DUPLICATE') {
+      return errorResponse('CONFLICT', error.message, 409);
     }
     if (error.message && (error.message.includes('FOREIGN KEY constraint failed') || error.message.includes('D1_ERROR'))) {
       return errorResponse('BAD_REQUEST', 'Invalid academic relationship or duplicate entry provided.', 400);
