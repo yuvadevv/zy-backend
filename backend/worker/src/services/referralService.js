@@ -352,6 +352,61 @@ export async function revertOrderReferralQualification(db, internalOrderId) {
   }
 }
 
+
+// ---------------------------------------------------------------------------
+// Leaderboard ("connectors") with admin adjustments.
+// An admin can edit a person's shown count or position. The edit is stored as an offset (delta) on top of the real
+// referral count, so real data is never touched and the board re-ranks by itself. A person with an adjustment wins ties.
+// ---------------------------------------------------------------------------
+let boardTableReady = false;
+export async function ensureBoardTable(db) {
+  if (boardTableReady) return;
+  await db.prepare(`CREATE TABLE IF NOT EXISTS referral_board_adjustments (
+    student_id TEXT PRIMARY KEY, delta INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL, updated_by TEXT
+  )`).bind().run();
+  boardTableReady = true;
+}
+
+/** Every person on the connectors board, ranked. Each row: real, delta, score, rank. */
+export async function loadConnectorsBoard(db) {
+  await ensureBoardTable(db);
+  const real = await db.prepare(`
+    SELECT s.id AS student_id, s.name AS student_name, s.roll_number, s.user_type, c.name AS college_name, b.name AS branch_name,
+           COUNT(r.id) AS real_count, MIN(r.created_at) AS first_at
+    FROM referrals r
+    JOIN students s ON r.referrer_id = s.id
+    LEFT JOIN colleges c ON s.college_id = c.id
+    LEFT JOIN branches b ON s.branch_id = b.id
+    WHERE r.status != 'reversed'
+    GROUP BY s.id, s.name, s.roll_number, s.user_type, c.name, b.name
+  `).bind().all();
+  const adj = await db.prepare('SELECT student_id, delta FROM referral_board_adjustments WHERE delta != 0').bind().all();
+  const delta = new Map((adj.results || []).map((a) => [a.student_id, Number(a.delta) || 0]));
+  const byId = new Map();
+  for (const r of real.results || []) byId.set(r.student_id, { ...r, real_count: Number(r.real_count) || 0 });
+  // people with an adjustment but no referrals yet still appear
+  const missing = [...delta.keys()].filter((id) => !byId.has(id));
+  if (missing.length) {
+    const ph = missing.map(() => '?').join(',');
+    const extra = await db.prepare(`
+      SELECT s.id AS student_id, s.name AS student_name, s.roll_number, s.user_type, c.name AS college_name, b.name AS branch_name
+      FROM students s LEFT JOIN colleges c ON s.college_id = c.id LEFT JOIN branches b ON s.branch_id = b.id WHERE s.id IN (${ph})
+    `).bind(...missing).all();
+    for (const r of extra.results || []) byId.set(r.student_id, { ...r, real_count: 0, first_at: null });
+  }
+  const rows = [...byId.values()].map((r) => {
+    const d = delta.get(r.student_id) || 0;
+    return { ...r, delta: d, score: Math.max(0, r.real_count + d), adjusted: d !== 0 };
+  }).filter((r) => r.score > 0 || r.adjusted);
+  rows.sort((a, b) =>
+    b.score - a.score ||
+    (b.adjusted ? 1 : 0) - (a.adjusted ? 1 : 0) || // an admin-set person wins ties
+    (a.first_at ?? 0) - (b.first_at ?? 0) ||
+    String(a.student_name || '').localeCompare(String(b.student_name || '')));
+  rows.forEach((r, i) => { r.rank = i + 1; });
+  return rows;
+}
+
 /**
  * Retrieves deterministic Leaderboard data:
  * - 'connectors': ranked by attributed registrations (status != 'reversed')
@@ -395,36 +450,16 @@ export async function getReferralLeaderboard(db, type = 'connectors', limit = 50
     return results;
   }
 
-  // Default: 'connectors' (attributed registrations)
-  const rows = await db.prepare(`
-    SELECT 
-      s.id as student_id,
-      s.name as student_name,
-      c.name as college_name,
-      b.name as branch_name,
-      s.user_type as user_type,
-      COUNT(r.id) as score,
-      MIN(r.created_at) as first_achievement_at
-    FROM referrals r
-    JOIN students s ON r.referrer_id = s.id
-    LEFT JOIN colleges c ON s.college_id = c.id
-    LEFT JOIN branches b ON s.branch_id = b.id
-    WHERE r.status != 'reversed'
-    GROUP BY s.id, s.name, c.name, b.name, s.user_type
-    ORDER BY score DESC, first_achievement_at ASC, s.name ASC
-    LIMIT ?
-  `).bind(safeLimit).all();
-
-  const results = (rows.results || []).map((row, index) => ({
-    rank: index + 1,
+  // Default: 'connectors' (attributed registrations, with admin adjustments)
+  const board = await loadConnectorsBoard(db);
+  return board.slice(0, safeLimit).map((row) => ({
+    rank: row.rank,
     student_id: row.student_id,
     display_name: formatPublicDisplayName(row.student_name),
     college: row.college_name || 'Campus',
     branch: row.user_type === 'faculty' ? `Faculty${row.branch_name ? ' · ' + row.branch_name : ''}` : (row.branch_name || 'Student'),
     is_faculty: row.user_type === 'faculty',
-    count: Number(row.score) || 0,
-    achieved_at: row.first_achievement_at
+    count: row.score,
+    achieved_at: row.first_at
   }));
-
-  return results;
 }

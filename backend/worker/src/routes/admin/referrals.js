@@ -1,4 +1,5 @@
 import { successResponse, errorResponse } from '../../utils/response.js';
+import { getOrCreateReferralCode, loadConnectorsBoard, ensureBoardTable } from '../../services/referralService.js';
 
 export async function handleAdminGetReferrals(request, env) {
   try {
@@ -16,30 +17,43 @@ export async function handleAdminGetReferrals(request, env) {
         r.qualified_at,
         r.created_at,
         r.updated_at,
+        r.referrer_id, r.referred_id, r.referrer_coins, r.referee_coins, r.qualifying_ref,
         s_referrer.name as referrer_name,
         s_referrer.roll_number as referrer_roll,
+        s_referrer.email as referrer_email,
+        s_referrer.phone as referrer_phone,
         s_referred.name as referred_name,
-        s_referred.roll_number as referred_roll
+        s_referred.roll_number as referred_roll,
+        s_referred.email as referred_email,
+        s_referred.phone as referred_phone
       FROM referrals r
       LEFT JOIN students s_referrer ON r.referrer_id = s_referrer.id
       LEFT JOIN students s_referred ON r.referred_id = s_referred.id
     `;
     const params = [];
 
-    if (status) {
-      query += ` WHERE r.status = ?`;
-      params.push(status);
+    const where = [];
+    const fparams = [];
+    if (status) { where.push('r.status = ?'); fparams.push(status); }
+    const q = String(url.searchParams.get('q') || '').trim().toLowerCase().slice(0, 60);
+    if (q) {
+      const like = `%${q}%`;
+      where.push(`(LOWER(r.referral_code) LIKE ? OR LOWER(s_referrer.name) LIKE ? OR LOWER(s_referrer.roll_number) LIKE ? OR LOWER(s_referrer.email) LIKE ?
+        OR LOWER(s_referred.name) LIKE ? OR LOWER(s_referred.roll_number) LIKE ? OR LOWER(s_referred.email) LIKE ?)`);
+      fparams.push(like, like, like, like, like, like, like);
     }
+    const whereSql = where.length ? ` WHERE ${where.join(' AND ')}` : '';
+    query += whereSql;
+    params.push(...fparams);
 
     query += ` ORDER BY r.created_at DESC LIMIT ? OFFSET ?`;
     params.push(limit, offset);
 
     const rows = await env.DB.prepare(query).bind(...params).all();
 
-    const countQuery = status 
-      ? `SELECT COUNT(*) as total FROM referrals WHERE status = ?`
-      : `SELECT COUNT(*) as total FROM referrals`;
-    const countRes = await env.DB.prepare(countQuery).bind(...(status ? [status] : [])).first();
+    const countRes = await env.DB.prepare(`SELECT COUNT(*) as total FROM referrals r
+      LEFT JOIN students s_referrer ON r.referrer_id = s_referrer.id
+      LEFT JOIN students s_referred ON r.referred_id = s_referred.id${whereSql}`).bind(...fparams).first();
 
     return successResponse({
       referrals: rows.results || [],
@@ -204,5 +218,233 @@ export async function handleAdminAdjustCoins(request, env, context) {
   } catch (err) {
     console.error('Admin coin adjust failed:', err);
     return errorResponse('SERVER_ERROR', 'Failed to adjust coins', 500);
+  }
+}
+
+
+// ---------------------------------------------------------------------------
+// Editing referrals (admin): add, change status / referrer, delete. Coins follow the change.
+// ---------------------------------------------------------------------------
+const STATUSES = ['pending', 'qualified', 'reversed'];
+
+async function findStudent(db, ident) {
+  const v = String(ident || '').trim();
+  if (!v) return null;
+  return db.prepare('SELECT id, name, roll_number FROM students WHERE id = ? OR UPPER(roll_number) = ? OR LOWER(email) = ?')
+    .bind(v, v.toUpperCase(), v.toLowerCase()).first();
+}
+
+async function audit(env, context, action, entityId, after) {
+  await env.DB.prepare(`
+    INSERT INTO audit_logs (id, actor_id, actor_role, action, entity_type, entity_id, after_value, created_at)
+    VALUES (lower(hex(randomblob(16))), ?, ?, ?, 'referral', ?, ?, ?)
+  `).bind(context.admin.id, context.admin.role, action, entityId, JSON.stringify(after), Date.now()).run().catch(() => {});
+}
+
+/** Take back what this referral paid out (both people) and free the ledger keys so it can pay again later. */
+async function clawBack(db, ref, note) {
+  const stamp = Date.now();
+  const rr = await db.prepare('SELECT delta FROM coin_ledger WHERE ref_key = ?').bind(`referral_reward:${ref.id}`).first();
+  const rb = await db.prepare('SELECT delta FROM coin_ledger WHERE ref_key = ?').bind(`referral_bonus:${ref.id}`).first();
+  if (rr?.delta > 0) await debitCoins(db, ref.referrer_id, rr.delta, 'referral_reversal', `referral_reversal_r:${ref.id}:${stamp}`, { allowPartial: true, note });
+  if (rb?.delta > 0) await debitCoins(db, ref.referred_id, rb.delta, 'referral_reversal', `referral_reversal_b:${ref.id}:${stamp}`, { allowPartial: true, note });
+  await db.prepare(`UPDATE coin_ledger SET ref_key = ref_key || ':void${stamp}' WHERE ref_key IN (?, ?)`).bind(`referral_reward:${ref.id}`, `referral_bonus:${ref.id}`).run();
+  return { referrer: rr?.delta > 0 ? rr.delta : 0, referee: rb?.delta > 0 ? rb.delta : 0 };
+}
+
+async function payOut(db, ref, referrerCoins, refereeCoins) {
+  await creditCoins(db, ref.referrer_id, referrerCoins, 'referral_reward', `referral_reward:${ref.id}`, 'Referral reward (admin)');
+  await creditCoins(db, ref.referred_id, refereeCoins, 'referral_bonus', `referral_bonus:${ref.id}`, 'Welcome bonus for joining with a referral (admin)');
+}
+
+/** PATCH /api/admin/referrals/:id  { status?, referrer?: roll number | email | student id, pay_coins?: boolean } */
+export async function handleAdminUpdateReferral(request, env, context, id) {
+  try {
+    await ensureCoinSchema(env.DB);
+    const body = await request.json().catch(() => ({}));
+    const ref = await env.DB.prepare('SELECT * FROM referrals WHERE id = ?').bind(id).first();
+    if (!ref) return errorResponse('NOT_FOUND', 'Referral not found', 404);
+    const now = Date.now();
+    const changes = {};
+
+    // 1. Change who referred
+    if (body.referrer !== undefined && String(body.referrer).trim() !== '') {
+      const next = await findStudent(env.DB, body.referrer);
+      if (!next) return errorResponse('NOT_FOUND', 'No student found for the new referrer', 404);
+      if (next.id === ref.referred_id) return errorResponse('BAD_REQUEST', 'A student cannot refer themselves', 400);
+      if (next.id !== ref.referrer_id) {
+        const code = await getOrCreateReferralCode(env.DB, next.id);
+        let paid = null;
+        if (ref.status === 'qualified') {
+          // the old referrer loses the reward, the new one gets it
+          paid = await clawBack(env.DB, ref, 'Referral moved to another referrer');
+        }
+        await env.DB.prepare('UPDATE referrals SET referrer_id = ?, referral_code = ?, updated_at = ? WHERE id = ?').bind(next.id, code, now, id).run();
+        ref.referrer_id = next.id;
+        if (paid) {
+          const settings = await getCoinSettings(env.DB);
+          const rc = settings.coins_enabled ? (paid.referrer || settings.referral_reward_coins) : 0;
+          const ec = settings.coins_enabled ? (paid.referee || settings.referral_bonus_coins) : 0;
+          await payOut(env.DB, ref, rc, ec);
+        }
+        changes.referrer = next.roll_number || next.id;
+      }
+    }
+
+    // 2. Change status
+    if (body.status !== undefined && body.status !== ref.status) {
+      if (!STATUSES.includes(body.status)) return errorResponse('BAD_REQUEST', 'status must be pending, qualified or reversed', 400);
+      const payCoins = body.pay_coins !== false;
+      if (body.status === 'qualified') {
+        const settings = await getCoinSettings(env.DB);
+        const rc = payCoins && settings.coins_enabled ? settings.referral_reward_coins : 0;
+        const ec = payCoins && settings.coins_enabled ? settings.referral_bonus_coins : 0;
+        await env.DB.prepare(`UPDATE referrals SET status = 'qualified', qualifying_ref = COALESCE(qualifying_ref, 'admin'), qualified_at = ?, updated_at = ?,
+          referrer_coins = ?, referee_coins = ? WHERE id = ?`).bind(now, now, rc, ec, id).run();
+        await payOut(env.DB, ref, rc, ec);
+        changes.coins = { referrer: rc, referee: ec };
+      } else {
+        if (ref.status === 'qualified') changes.clawed_back = await clawBack(env.DB, ref, `Referral set to ${body.status} by admin`);
+        await env.DB.prepare(`UPDATE referrals SET status = ?, qualifying_order_id = NULL, qualifying_ref = NULL, qualified_at = NULL,
+          referrer_coins = 0, referee_coins = 0, updated_at = ? WHERE id = ?`).bind(body.status, now, id).run();
+      }
+      changes.status = body.status;
+    }
+
+    if (!Object.keys(changes).length) return errorResponse('BAD_REQUEST', 'Nothing to change', 400);
+    await audit(env, context, 'REFERRAL_EDIT', id, changes);
+    const fresh = await env.DB.prepare('SELECT id, status, referrer_id, referred_id, referral_code FROM referrals WHERE id = ?').bind(id).first();
+    return successResponse({ referral: fresh, changes }, 200);
+  } catch (err) {
+    console.error('Admin referral update failed:', err);
+    return errorResponse('SERVER_ERROR', 'Failed to update referral', 500);
+  }
+}
+
+/** DELETE /api/admin/referrals/:id : removes the record and takes back any coins it paid. */
+export async function handleAdminDeleteReferral(request, env, context, id) {
+  try {
+    await ensureCoinSchema(env.DB);
+    const ref = await env.DB.prepare('SELECT * FROM referrals WHERE id = ?').bind(id).first();
+    if (!ref) return errorResponse('NOT_FOUND', 'Referral not found', 404);
+    let clawed = null;
+    if (ref.status === 'qualified') clawed = await clawBack(env.DB, ref, 'Referral removed by admin');
+    await env.DB.prepare('DELETE FROM referrals WHERE id = ?').bind(id).run();
+    await audit(env, context, 'REFERRAL_DELETE', id, { referrer_id: ref.referrer_id, referred_id: ref.referred_id, status: ref.status, clawed_back: clawed });
+    return successResponse({ deleted: true, clawed_back: clawed }, 200);
+  } catch (err) {
+    console.error('Admin referral delete failed:', err);
+    return errorResponse('SERVER_ERROR', 'Failed to delete referral', 500);
+  }
+}
+
+/** POST /api/admin/referrals  { referrer, referred, status? ('pending' default | 'qualified'), pay_coins? } */
+export async function handleAdminCreateReferral(request, env, context) {
+  try {
+    await ensureCoinSchema(env.DB);
+    const body = await request.json().catch(() => ({}));
+    const referrer = await findStudent(env.DB, body.referrer);
+    const referred = await findStudent(env.DB, body.referred);
+    if (!referrer) return errorResponse('NOT_FOUND', 'Referrer not found (use roll number, e-mail or id)', 404);
+    if (!referred) return errorResponse('NOT_FOUND', 'Referred student not found (use roll number, e-mail or id)', 404);
+    if (referrer.id === referred.id) return errorResponse('BAD_REQUEST', 'A student cannot refer themselves', 400);
+    const dup = await env.DB.prepare('SELECT id FROM referrals WHERE referred_id = ?').bind(referred.id).first();
+    if (dup) return errorResponse('CONFLICT', 'That student is already attributed to a referrer. Edit that record instead.', 409);
+
+    const id = crypto.randomUUID();
+    const now = Date.now();
+    const code = await getOrCreateReferralCode(env.DB, referrer.id);
+    await env.DB.prepare(`INSERT INTO referrals (id, referrer_id, referred_id, referral_code, status, created_at, updated_at) VALUES (?, ?, ?, ?, 'pending', ?, ?)`)
+      .bind(id, referrer.id, referred.id, code, now, now).run();
+    let status = 'pending';
+    if (body.status === 'qualified') {
+      const settings = await getCoinSettings(env.DB);
+      const payCoins = body.pay_coins !== false;
+      const rc = payCoins && settings.coins_enabled ? settings.referral_reward_coins : 0;
+      const ec = payCoins && settings.coins_enabled ? settings.referral_bonus_coins : 0;
+      await env.DB.prepare(`UPDATE referrals SET status = 'qualified', qualifying_ref = 'admin', qualified_at = ?, updated_at = ?, referrer_coins = ?, referee_coins = ? WHERE id = ?`)
+        .bind(now, now, rc, ec, id).run();
+      await payOut(env.DB, { id, referrer_id: referrer.id, referred_id: referred.id }, rc, ec);
+      status = 'qualified';
+    }
+    await audit(env, context, 'REFERRAL_CREATE', id, { referrer: referrer.roll_number || referrer.id, referred: referred.roll_number || referred.id, status });
+    return successResponse({ id, status }, 201);
+  } catch (err) {
+    console.error('Admin referral create failed:', err);
+    return errorResponse('SERVER_ERROR', 'Failed to add referral', 500);
+  }
+}
+
+
+// ---------------------------------------------------------------------------
+// Leaderboard editing: change a person's shown count or position, the board re-ranks by itself.
+// ---------------------------------------------------------------------------
+const boardRow = (r) => ({
+  student_id: r.student_id, name: r.student_name, roll_number: r.roll_number, rank: r.rank,
+  real_count: r.real_count, shown_count: r.score, adjusted: r.adjusted
+});
+
+/** GET /api/admin/referrals/board */
+export async function handleAdminGetBoard(request, env) {
+  try {
+    const board = await loadConnectorsBoard(env.DB);
+    return successResponse({ board: board.slice(0, 200).map(boardRow), total: board.length }, 200);
+  } catch (err) {
+    console.error('Admin board failed:', err);
+    return errorResponse('SERVER_ERROR', 'Failed to load the leaderboard', 500);
+  }
+}
+
+/** The shown count that puts a person at 1-based `position`, given everyone else. null = impossible (tied neighbours). */
+export function scoreForPosition(others, position) {
+  const p = Math.max(1, Math.floor(position));
+  if (!others.length) return 1;
+  if (p === 1) return others[0].score + 1;
+  if (p > others.length) { const last = others[others.length - 1].score; return last > 0 ? last - 1 : null; } // last place
+  const above = others[p - 2].score;
+  const below = others[p - 1].score;
+  if (below >= above) return null; // two people tied right here, nothing fits between them
+  return below; // equal to the person pushed down: an admin-set person wins ties
+}
+
+/** PUT /api/admin/referrals/board/:studentId  { count?: number } or { position?: number } or { reset: true } */
+export async function handleAdminSetBoardEntry(request, env, context, studentId) {
+  try {
+    await ensureBoardTable(env.DB);
+    const body = await request.json().catch(() => ({}));
+    const board = await loadConnectorsBoard(env.DB);
+    const me = board.find((r) => r.student_id === studentId);
+    let realCount = me ? me.real_count : 0;
+    if (!me) {
+      const st = await env.DB.prepare('SELECT id FROM students WHERE id = ?').bind(studentId).first();
+      if (!st) return errorResponse('NOT_FOUND', 'Student not found', 404);
+    }
+
+    let target;
+    if (body.reset === true) target = realCount;
+    else if (body.count !== undefined && body.count !== '') {
+      target = Number(body.count);
+      if (!Number.isInteger(target) || target < 0 || target > 100000) return errorResponse('BAD_REQUEST', 'Count must be a whole number from 0 to 100000', 400);
+    } else if (body.position !== undefined && body.position !== '') {
+      const pos = Number(body.position);
+      if (!Number.isInteger(pos) || pos < 1 || pos > 1000) return errorResponse('BAD_REQUEST', 'Position must be a whole number from 1', 400);
+      const others = board.filter((r) => r.student_id !== studentId);
+      target = scoreForPosition(others, pos);
+      if (target === null) return errorResponse('CONFLICT', 'That position sits between two people with the same count. Set a count instead.', 409);
+    } else return errorResponse('BAD_REQUEST', 'Send a count, a position or reset', 400);
+
+    const delta = target - realCount;
+    const now = Date.now();
+    if (delta === 0) await env.DB.prepare('DELETE FROM referral_board_adjustments WHERE student_id = ?').bind(studentId).run();
+    else await env.DB.prepare(`INSERT INTO referral_board_adjustments (student_id, delta, updated_at, updated_by) VALUES (?, ?, ?, ?)
+      ON CONFLICT(student_id) DO UPDATE SET delta = excluded.delta, updated_at = excluded.updated_at, updated_by = excluded.updated_by`)
+      .bind(studentId, delta, now, context.admin.id).run();
+    await audit(env, context, 'BOARD_EDIT', studentId, { real_count: realCount, shown_count: target, delta });
+
+    const after = (await loadConnectorsBoard(env.DB)).find((r) => r.student_id === studentId);
+    return successResponse({ entry: after ? boardRow(after) : { student_id: studentId, rank: null, real_count: realCount, shown_count: target, adjusted: delta !== 0 } }, 200);
+  } catch (err) {
+    console.error('Admin board edit failed:', err);
+    return errorResponse('SERVER_ERROR', 'Failed to edit the leaderboard', 500);
   }
 }

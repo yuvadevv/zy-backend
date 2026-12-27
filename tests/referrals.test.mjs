@@ -133,6 +133,8 @@ function createMockDB() {
                   results.push({
                     student_id: sId,
                     student_name: s.name,
+                    real_count: entry.score,
+                    first_at: entry.first,
                     score: entry.score,
                     first_achievement_at: entry.first
                   });

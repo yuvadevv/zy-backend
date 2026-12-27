@@ -1,3 +1,4 @@
+import { clearDeviceFlags, forgetStudentStatus } from '../../middleware/deviceGuard.js';
 import { errorResponse, successResponse } from '../../utils/response.js';
 import { hasPermission } from './roles.js';
 import { getStudentFullDetails } from '../../services/adminService.js';
@@ -157,6 +158,8 @@ export async function handlePatchUserStatus(request, env, context, userId) {
     if (result.meta.changes === 0) {
       return errorResponse('NOT_FOUND', 'User not found', 404);
     }
+    if (status === 'active') await clearDeviceFlags(env, userId);
+    else forgetStudentStatus(userId);
 
     // Log the audit event
     await env.DB.prepare(`
