@@ -280,6 +280,21 @@ export function normalizeStudentIds(rawIds) {
   return [...new Set(trimmed)].slice(0, 500);
 }
 
+/** Students who ordered from campus counters / KREYA stalls / specific counters (used by the Food & KREYA staff "Notify" tool). */
+export function foodScopeSql(filter = {}, col = 'ps.student_id') {
+  const fs = filter.foodScope;
+  if (!fs) return null;
+  const base = `EXISTS (SELECT 1 FROM food_orders fo JOIN food_vendors fv ON fv.id = fo.vendor_id WHERE fo.student_id = ${col}`;
+  if (fs === 'kreya') return { sql: `${base} AND fv.event_scope = 'kreya27')`, params: [] };
+  if (fs === 'campus') return { sql: `${base} AND COALESCE(fv.event_scope, '') != 'kreya27')`, params: [] };
+  if (fs === 'counter') {
+    const ids = (Array.isArray(filter.vendorIds) ? filter.vendorIds : []).filter((x) => typeof x === 'string' && x).slice(0, 50);
+    if (!ids.length) return { sql: '1 = 0', params: [] };
+    return { sql: `${base} AND fo.vendor_id IN (${ids.map(() => '?').join(',')}))`, params: ids };
+  }
+  return { sql: '1 = 0', params: [] }; // unknown scope: fail closed
+}
+
 /**
  * Helper to build SQL filter for audience
  */
@@ -318,6 +333,9 @@ export function buildAudienceQuery(filter = {}) {
     whereClauses.push('s.section = ?');
     params.push(filter.section);
   }
+
+  const fsc = foodScopeSql(filter, 'ps.student_id');
+  if (fsc) { whereClauses.push(fsc.sql); params.push(...fsc.params); }
 
   if (filter.service === 'food') {
     whereClauses.push(`EXISTS (SELECT 1 FROM food_orders fo WHERE fo.student_id = ps.student_id)`);
@@ -376,7 +394,7 @@ export async function handleGetAudienceCount(request, env, context) {
 /** 'broadcast' = everyone sees it (also students who join later). Targeted campaigns are only visible to their recipients. */
 function audienceTypeForCampaign(f = {}) {
   const targeted = f.mode === 'individual' || f.mode === 'selected' || f.studentIds !== undefined;
-  const narrowed = ['branchId', 'studyYearId', 'section'].some((k) => f[k] && f[k] !== 'all') || (f.service && f.service !== 'all');
+  const narrowed = ['branchId', 'studyYearId', 'section'].some((k) => f[k] && f[k] !== 'all') || (f.service && f.service !== 'all') || !!f.foodScope;
   return targeted || narrowed ? 'campaign' : 'broadcast';
 }
 
@@ -394,6 +412,8 @@ function buildInAppAudience(filter = {}) {
   if (filter.branchId && filter.branchId !== 'all') { where.push('s.branch_id = ?'); params.push(filter.branchId); }
   if (filter.studyYearId && filter.studyYearId !== 'all') { where.push('s.study_year_id = ?'); params.push(filter.studyYearId); }
   if (filter.section && filter.section !== 'all') { where.push('s.section = ?'); params.push(filter.section); }
+  const fsc = foodScopeSql(filter, 's.id');
+  if (fsc) { where.push(fsc.sql); params.push(...fsc.params); }
   if (filter.service === 'food') where.push('EXISTS (SELECT 1 FROM food_orders fo WHERE fo.student_id = s.id)');
   else if (filter.service === 'printing') where.push('EXISTS (SELECT 1 FROM orders o WHERE o.student_id = s.id)');
   return { where, params };

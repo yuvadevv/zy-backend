@@ -9,6 +9,7 @@ import {
 import { listFoodUtrPayments, reviewFoodUtrPayment } from '../services/foodUpiService.js';
 import { successResponse, errorResponse } from '../utils/response.js';
 import { handleListFoodCouponsAdmin, handleCreateFoodCoupon, handlePatchFoodCoupon, handleDeleteFoodCoupon } from './admin/foodCoupons.js';
+import { handleStaffNotifyOptions, handleStaffNotifyAudience, handleStaffNotifySend } from './admin/staffNotify.js';
 import { verifyAdminAuth, requirePermission, requireFoodTab, getFoodVendorScope } from '../middleware/adminAuth.js';
 import {
   handleAdminGetOrders,
@@ -185,6 +186,10 @@ adminRouter.delete('/notifications/:id', perm('notifications.manage'), async (re
 });
 
 // Push Notification Broadcast Center
+// Food owner / counter staff / KREYA organisers: notify their own customers (scope is enforced inside the handlers)
+adminRouter.get('/staff-notify/options', handleStaffNotifyOptions);
+adminRouter.get('/staff-notify/audience', handleStaffNotifyAudience);
+adminRouter.post('/staff-notify/send', handleStaffNotifySend);
 adminRouter.get('/notifications/broadcast/audience-count', perm('notifications.view'), handleGetAudienceCount);
 adminRouter.post('/notifications/broadcast', perm('notifications.manage'), handleAdminBroadcast);
 adminRouter.get('/notifications/broadcast/campaigns', perm('notifications.view'), handleAdminGetCampaigns);
