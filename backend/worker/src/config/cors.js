@@ -6,8 +6,13 @@ const DEFAULT_PATTERNS = [
   /^https:\/\/([a-z0-9-]+\.)*blintzy\.com$/,
 ];
 
+const LOCAL = /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/;
+const isProd = (env) => env.VERCEL === '1' || env.ENVIRONMENT === 'production' || env.NODE_ENV === 'production';
+
 export function resolveAllowedOrigin(origin, env = {}) {
   if (!origin) return null;
+  // Pages running on someone's own localhost must never be trusted by the live API
+  if (LOCAL.test(origin) && isProd(env)) return null;
   const extra = String(env.ALLOWED_ORIGINS || '')
     .split(',')
     .map((s) => s.trim())

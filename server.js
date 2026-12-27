@@ -80,7 +80,7 @@ const env = {
   PAYMENT_MODE: process.env.PAYMENT_MODE || 'razorpay',
   CRON_SECRET: process.env.CRON_SECRET,
   // Fail-closed: on Vercel default to production so dev auth/mock-payment bypasses can never be active by accident
-  ENVIRONMENT: process.env.ENVIRONMENT || (process.env.VERCEL === '1' ? 'production' : 'development'),
+  ENVIRONMENT: process.env.ENVIRONMENT || ((process.env.VERCEL === '1' || process.env.NODE_ENV === 'production') ? 'production' : 'development'),
   FIREBASE_PROJECT_ID: process.env.FIREBASE_PROJECT_ID,
   FIREBASE_CLIENT_EMAIL: process.env.FIREBASE_CLIENT_EMAIL,
   FIREBASE_PRIVATE_KEY: process.env.FIREBASE_PRIVATE_KEY,
@@ -152,12 +152,19 @@ const server = http.createServer(async (req, res) => {
       duplex: 'half'
     });
 
+    // Developer shortcuts (dev_admin / test_student_* tokens, mock payments) only work for a caller ON this machine.
+    // Anything arriving through a proxy / from another address always runs in production mode, even if ENVIRONMENT
+    // was left as "development" by mistake on a server.
+    const remote = req.socket?.remoteAddress || '';
+    const isLoopback = ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(remote) && !req.headers['x-forwarded-for'] && process.env.VERCEL !== '1';
+    const reqEnv = (env.ENVIRONMENT === 'development' && !isLoopback) ? { ...env, ENVIRONMENT: 'production', PAYMENT_MODE: env.PAYMENT_MODE === 'mock' ? 'razorpay' : env.PAYMENT_MODE } : env;
+
     const ctx = {
       waitUntil: (p) => Promise.resolve(p).catch((e) => console.error('waitUntil task failed:', e?.message || e)),
       passThroughOnException: () => { }
     };
 
-    const webResponse = await worker.fetch(webRequest, env, ctx);
+    const webResponse = await worker.fetch(webRequest, reqEnv, ctx);
 
     res.statusCode = webResponse.status;
     webResponse.headers.forEach((val, key) => {

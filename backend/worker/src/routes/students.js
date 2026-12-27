@@ -10,7 +10,7 @@ export async function handleGetMe(request, env, context) {
     // Same person signing in with a different login method (same verified email): reuse the profile they already have.
     if (!student && context.user?.email) {
       try {
-        const moved = await relinkStudentByEmail(env.DB, userId, context.user.email);
+        const moved = context.user.emailVerified ? await relinkStudentByEmail(env.DB, userId, context.user.email) : null;
         if (moved) student = await getStudentByUserId(env.DB, userId);
       } catch (linkErr) {
         console.warn('Account relink skipped:', linkErr?.message);
@@ -73,7 +73,7 @@ export async function handlePutMe(request, env, context) {
     let existing = await getStudentByUserId(env.DB, userId);
     if (!existing && context.user?.email) {
       try {
-        if (await relinkStudentByEmail(env.DB, userId, context.user.email)) existing = await getStudentByUserId(env.DB, userId);
+        if (context.user.emailVerified && await relinkStudentByEmail(env.DB, userId, context.user.email)) existing = await getStudentByUserId(env.DB, userId);
       } catch (linkErr) { console.warn('Account relink skipped:', linkErr?.message); }
     }
     const wasIncomplete = !existing || !existing.academic_profile_completed;

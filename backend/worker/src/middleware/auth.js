@@ -43,7 +43,8 @@ export async function verifyAuth(request, env) {
       context: {
         user: {
           id: token,
-          email: `${token}@campus.edu`
+          email: `${token}@campus.edu`,
+          emailVerified: true
         },
         userId: token
       }
@@ -96,11 +97,15 @@ export async function verifyAuth(request, env) {
         .catch(() => {});
     }
 
+    // Only a verified e-mail may be used to claim existing data (account re-linking, vendor lookup by e-mail).
+    const emailVerified = payload.user_metadata?.email_verified === true || payload.email_verified === true
+      || (Array.isArray(payload.amr) && payload.amr.some((a) => ['oauth', 'otp', 'magiclink', 'sso/saml'].includes(a?.method)));
     return {
       context: {
         user: {
           id: userId,
-          email: payload.email
+          email: payload.email,
+          emailVerified
         },
         userId
       }

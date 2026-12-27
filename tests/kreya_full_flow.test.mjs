@@ -91,6 +91,18 @@ test('KREYA full flow: students, stall staff, owner, tokens', async () => {
   const o2 = await pay(stu(2), [{ productId: biryani, quantity: 1 }, { productId: noodles, quantity: 1 }, { productId: shake, quantity: 2 }]); check('student orders from 3 stalls in ONE cart', o2.ok);
   const o3 = await pay(stu(3), [{ productId: biryani, quantity: 1 }], { cash: true }); check('cash at counter is refused (online payment only)', !o3.ok && o3.r.status === 400);
 
+  // pause switches: KREYA and campus food are separate. Paused = browse works, ordering is refused.
+  const setSetting = (k, v) => d.exec(`INSERT OR REPLACE INTO platform_settings (setting_key, setting_value, updated_at) VALUES ('${k}', '${v}', ${now})`);
+  setSetting('kreya_orders_enabled', 'false');
+  const pz = await pay(stu(5), [{ productId: biryani, quantity: 1 }]);
+  check("KREYA paused: fest order is refused with ORDERS_STOPPED", !pz.ok && pz.r.status === 403 && pz.r.json?.error?.code === 'ORDERS_STOPPED', `status ${pz.r?.status}`);
+  r = await call('GET', '/api/food/products?scope=kreya27'); check('KREYA paused: students can still browse all dishes', r.status === 200 && r.data.products.length === 3);
+  r = await call('GET', '/api/platform/status'); check('public status tells the app KREYA is paused (food still on)', r.data.kreya_orders_enabled === false && r.data.food_orders_enabled === true);
+  setSetting('kreya_orders_enabled', 'true'); setSetting('food_orders_enabled', 'false');
+  const pf = await pay(stu(5), [{ productId: biryani, quantity: 999 }]); // too many on purpose: fails on stock, which is checked AFTER the pause gate
+  check('campus food paused does NOT block KREYA stalls (fails on stock, not ORDERS_STOPPED)', !pf.ok && pf.r.json?.error?.code !== 'ORDERS_STOPPED', JSON.stringify(pf.r?.json?.error || {}).slice(0, 100));
+  setSetting('food_orders_enabled', 'true');
+
   // each stall's staff sees ONLY its own orders
   const list = async (t, q = '') => (await call('GET', `/api/admin/food/orders${q}`, { token: t })).data;
   const la = (await list(tA)).orders, lb = (await list(tB)).orders, lc = (await list(tC)).orders;

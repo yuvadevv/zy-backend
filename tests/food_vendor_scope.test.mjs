@@ -45,3 +45,17 @@ test('analytics and pickup code are scoped for counter staff', async () => {
   const bossList = await (await handleAdminGetFoodOrders(req(), { DB: db }, boss)).json();
   assert.ok(bossList.data.orders[0].pickup_otp);
 });
+
+test('staff and admin order lists show the student branch, year, section and block', async () => {
+  raw.exec(`CREATE TABLE branches (id TEXT PRIMARY KEY, name TEXT); CREATE TABLE academic_years (id TEXT PRIMARY KEY, label TEXT);
+            CREATE TABLE sections (id TEXT PRIMARY KEY, name TEXT); CREATE TABLE blocks (id TEXT PRIMARY KEY, name TEXT);
+            CREATE TABLE students (id TEXT PRIMARY KEY, roll_number TEXT, branch_id TEXT, study_year_id TEXT, section TEXT, block_id TEXT);
+            INSERT INTO branches VALUES ('b1','CSE'); INSERT INTO academic_years VALUES ('y3','3rd Year'); INSERT INTO sections VALUES ('sa','A'); INSERT INTO blocks VALUES ('bk2','2');
+            INSERT INTO students VALUES ('s1','21RCE001','b1','y3','sa','bk2');`);
+  const staff = await (await handleAdminGetFoodOrders(req(), { DB: db }, scoped)).json();
+  const o = staff.data.orders[0];
+  assert.equal(o.student_branch, 'CSE'); assert.equal(o.student_year, '3rd Year');
+  assert.equal(o.student_section, 'A'); assert.equal(o.student_block, '2'); assert.equal(o.student_roll_number, '21RCE001');
+  const one = await (await handleAdminGetFoodOrderById(req(), { DB: db }, scoped, 'a')).json();
+  assert.equal(one.data.order.student_block, '2');
+});

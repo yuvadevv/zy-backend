@@ -581,7 +581,7 @@ export async function handleGetFoodProducts(request, env, context) {
     if (isDefaultQuery) {
       const cached = productsCache.get(cacheKey);
       if (cached && (Date.now() - cached.timestamp < PRODUCTS_CACHE_TTL)) {
-        return successResponse(cached.data, 200, { 'Cache-Control': 'no-store' });
+        return successResponse(cached.data, 200, { 'Cache-Control': 'public, s-maxage=5, stale-while-revalidate=20' });
       }
     }
 
@@ -692,7 +692,7 @@ export async function handleGetFoodProducts(request, env, context) {
       productsCache.set(cacheKey, { timestamp: Date.now(), data: responsePayload });
     }
 
-    return successResponse(responsePayload, 200, { 'Cache-Control': 'no-store' });
+    return successResponse(responsePayload, 200, isDefaultQuery ? { 'Cache-Control': 'public, s-maxage=5, stale-while-revalidate=20' } : { 'Cache-Control': 'no-store' });
   } catch (err) {
     console.error('Get Food Products Error:', err);
     return errorResponse('SERVER_ERROR', 'Failed to retrieve food products', 500);
@@ -822,7 +822,7 @@ export async function handleGetFoodVendors(request, env, context) {
     }));
 
     const festLocked = await isKreyaLocked(env.DB, env).catch(() => false);
-    return successResponse({ vendors: festLocked ? vendors.filter((v) => v.eventScope !== 'kreya27') : vendors });
+    return successResponse({ vendors: festLocked ? vendors.filter((v) => v.eventScope !== 'kreya27') : vendors }, 200, { 'Cache-Control': 'public, s-maxage=10, stale-while-revalidate=60' });
   } catch (err) {
     console.error('Get Food Vendors Error:', err);
     return errorResponse('SERVER_ERROR', 'Failed to retrieve food vendors', 500);
@@ -937,6 +937,7 @@ export async function handleCreateFoodOrder(request, env, context) {
     // does not apply when EVERY dish in the cart belongs to a fest stall. The app-wide "stop all orders" still applies.
     let festOnlyCart = false;
     let hasFestItem = false;
+    let hasCampusItem = true;
     try {
       const peek = await request.clone().json().catch(() => null);
       const ids = [...new Set((Array.isArray(peek?.items) ? peek.items : []).map((i) => i?.productId || i?.id).filter(Boolean))].slice(0, 40);
@@ -947,6 +948,7 @@ export async function handleCreateFoodOrder(request, env, context) {
         ).bind(...ids).first();
         festOnlyCart = !!r && r.total === ids.length && Number(r.fest) === ids.length;
         hasFestItem = !!r && Number(r.fest) > 0;
+        hasCampusItem = !r || Number(r.total) > Number(r.fest || 0);
       }
     } catch { festOnlyCart = false; }
     // The owner can lock the whole fest (or schedule its opening): fest dishes cannot be ordered while it is closed
@@ -957,7 +959,7 @@ export async function handleCreateFoodOrder(request, env, context) {
     // Check if food service or orders are locked/stopped by administration
     try {
       const { results: settingRows } = await env.DB.prepare(
-        "SELECT setting_key, setting_value FROM platform_settings WHERE setting_key IN ('food_service_status', 'food_service_enabled', 'food_service_main_locked', 'food_service_lock_message', 'orders_enabled', 'food_orders_enabled', 'orders_paused_message')"
+        "SELECT setting_key, setting_value FROM platform_settings WHERE setting_key IN ('food_service_status', 'food_service_enabled', 'food_service_main_locked', 'food_service_lock_message', 'orders_enabled', 'food_orders_enabled', 'kreya_orders_enabled', 'kreya_orders_paused_message', 'orders_paused_message')"
       ).all();
       const fSettings = {};
       for (const r of settingRows || []) {
@@ -967,8 +969,14 @@ export async function handleCreateFoodOrder(request, env, context) {
       // 1. Check Stop Orders setting (App-wide order pause)
       const ordersEnabled = fSettings.orders_enabled === undefined || fSettings.orders_enabled === true || fSettings.orders_enabled === 'true';
       const foodOrdersEnabled = fSettings.food_orders_enabled === undefined || fSettings.food_orders_enabled === true || fSettings.food_orders_enabled === 'true';
-      if (!ordersEnabled || !foodOrdersEnabled) {
+      const kreyaOrdersEnabled = fSettings.kreya_orders_enabled === undefined || fSettings.kreya_orders_enabled === true || fSettings.kreya_orders_enabled === 'true';
+      // Campus food and KREYA'27 each have their own pause switch (plus the app-wide one)
+      if (!ordersEnabled || (hasCampusItem && !foodOrdersEnabled)) {
         const msg = fSettings.orders_paused_message || 'We are temporarily not accepting new orders right now. Please check back soon!';
+        return errorResponse('ORDERS_STOPPED', msg, 403);
+      }
+      if (hasFestItem && !kreyaOrdersEnabled) {
+        const msg = fSettings.kreya_orders_paused_message || fSettings.orders_paused_message || "KREYA'27 ordering is paused for a short while. You can still browse the stalls. Please check back soon!";
         return errorResponse('ORDERS_STOPPED', msg, 403);
       }
 

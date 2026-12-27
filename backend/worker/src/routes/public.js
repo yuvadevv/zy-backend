@@ -49,7 +49,7 @@ export async function handleGetContent(request, env) {
       };
     });
 
-    return successResponse({ content: parsedResults });
+    return successResponse({ content: parsedResults }, 200, { 'Cache-Control': 'public, s-maxage=30, stale-while-revalidate=120' });
   } catch (err) {
     console.error('Error fetching public content:', err);
     return errorResponse('INTERNAL_ERROR', 'Failed to fetch content', 500);
@@ -127,6 +127,14 @@ export async function handleGetPlatformStatus(request, env) {
         : (settings.food_orders_enabled === true || settings.food_orders_enabled === 'true');
     }
 
+    let kreyaOrdersEnabled = true;
+    if (settings.kreya_orders_enabled !== undefined) {
+      kreyaOrdersEnabled = typeof settings.kreya_orders_enabled === 'object'
+        ? Boolean(settings.kreya_orders_enabled?.enabled)
+        : (settings.kreya_orders_enabled === true || settings.kreya_orders_enabled === 'true');
+    }
+    const kreyaPausedMessage = settings.kreya_orders_paused_message || null;
+
     const ordersPausedMessage = settings.orders_paused_message ||
       'We are temporarily not accepting new orders right now. Please check back soon!';
 
@@ -151,6 +159,8 @@ export async function handleGetPlatformStatus(request, env) {
       orders_enabled: ordersEnabled,
       printing_orders_enabled: printingOrdersEnabled,
       food_orders_enabled: foodOrdersEnabled,
+      kreya_orders_enabled: kreyaOrdersEnabled,
+      kreya_orders_paused_message: kreyaPausedMessage,
       orders_paused_message: ordersPausedMessage,
       food_service_enabled: foodServiceEnabled,
       food_service_main_locked: foodServiceMainLocked,
@@ -179,7 +189,7 @@ export async function handleGetPlatformStatus(request, env) {
       }
     };
 
-    return successResponse(publicStatus);
+    return successResponse(publicStatus, 200, { 'Cache-Control': 'public, s-maxage=10, stale-while-revalidate=60' });
   } catch (err) {
     console.error('Error fetching platform status:', err);
     return errorResponse('INTERNAL_ERROR', 'Failed to fetch platform status', 500);

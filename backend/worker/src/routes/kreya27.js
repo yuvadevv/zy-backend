@@ -1,7 +1,7 @@
 import { ensureMoneySchema } from '../services/foodMoneyService.js';
 import { successResponse, errorResponse } from '../utils/response.js';
 import { ensureFoodTables, invalidateFoodProductsCache } from './food.js';
-import { logAdminFoodAudit } from './admin/food.js';
+import { logAdminFoodAudit, loadStudentAcademics, academicFields } from './admin/food.js';
 import { ensurePickupSlotSchema } from '../services/foodPickupSlots.js';
 import {
   KREYA_SCOPE, getKreyaConfig, saveKreyaConfig, getTopSpenders, getStudentStanding, getFestTotals,
@@ -9,6 +9,8 @@ import {
 } from '../services/kreya27Service.js';
 
 const noStore = { 'Cache-Control': 'no-store' };
+// Same answer for every student, so let the CDN serve it for a few seconds. This is what keeps the home page fast when hundreds open it at once.
+const edgeShort = { 'Cache-Control': 'public, s-maxage=10, stale-while-revalidate=60' };
 
 // ---------------- Student / public ----------------
 
@@ -25,7 +27,7 @@ export async function handleKreyaEvent(request, env) {
       },
       access: evaluateAccess(config, env),
       totals,
-    }, 200, noStore);
+    }, 200, edgeShort);
   } catch (err) {
     console.error('KREYA event error:', err);
     return errorResponse('SERVER_ERROR', 'Could not load KREYA\'27', 500);
@@ -208,7 +210,7 @@ export async function handleAdminKreyaOrders(request, env) {
     const { where, params } = buildOrderFilter(url);
     const base = `FROM food_orders o JOIN food_vendors v ON v.id = o.vendor_id WHERE ${where}`;
     const [rows, sum] = await Promise.all([
-      env.DB.prepare(`SELECT o.id, o.order_number, o.token_number, o.student_name, o.student_phone, o.vendor_id, o.vendor_name,
+      env.DB.prepare(`SELECT o.id, o.order_number, o.token_number, o.student_id, o.student_name, o.student_phone, o.vendor_id, o.vendor_name,
           o.payment_method, o.payment_status, o.order_status, o.subtotal, o.discount, o.grand_total, o.pickup_slot_label,
           o.created_at, o.collected_at ${base} ORDER BY o.created_at DESC LIMIT ? OFFSET ?`).bind(...params, limit, (page - 1) * limit).all(),
       env.DB.prepare(`SELECT COUNT(*) AS total, COALESCE(SUM(CASE WHEN o.payment_status='paid' AND o.order_status!='cancelled' THEN o.grand_total - o.platform_fee ELSE 0 END),0) AS revenue,
@@ -216,7 +218,9 @@ export async function handleAdminKreyaOrders(request, env) {
           SUM(CASE WHEN o.order_status='collected' THEN 1 ELSE 0 END) AS collected,
           SUM(CASE WHEN o.order_status='cancelled' THEN 1 ELSE 0 END) AS cancelled ${base}`).bind(...params).first(),
     ]);
-    const orders = await attachItems(env.DB, rows.results || []);
+    const withItems = await attachItems(env.DB, rows.results || []);
+    const academics = await loadStudentAcademics(env.DB, withItems.map((o) => o.student_id));
+    const orders = withItems.map((o) => ({ ...o, ...academicFields(academics, o.student_id) }));
     return successResponse({
       orders, page, limit, total: sum?.total || 0, totalPages: Math.max(1, Math.ceil((sum?.total || 0) / limit)),
       summary: { revenue: Math.round(Number(sum?.revenue || 0)), active: sum?.active || 0, collected: sum?.collected || 0, cancelled: sum?.cancelled || 0 },
@@ -234,11 +238,13 @@ export async function handleAdminKreyaExport(request, env) {
     await ensurePickupSlotSchema(env.DB);
     const url = new URL(request.url);
     const { where, params } = buildOrderFilter(url);
-    const rows = await env.DB.prepare(`SELECT o.id, o.order_number, o.token_number, o.student_name, o.student_phone, o.vendor_id, o.vendor_name,
+    const rows = await env.DB.prepare(`SELECT o.id, o.order_number, o.token_number, o.student_id, o.student_name, o.student_phone, o.vendor_id, o.vendor_name,
         o.payment_method, o.payment_status, o.order_status, o.subtotal, o.discount, o.grand_total, o.razorpay_payment_id, o.pickup_slot_label,
         o.created_at, o.collected_at
       FROM food_orders o JOIN food_vendors v ON v.id = o.vendor_id WHERE ${where} ORDER BY o.created_at DESC LIMIT 20000`).bind(...params).all();
-    const orders = await attachItems(env.DB, rows.results || []);
+    const withItems = await attachItems(env.DB, rows.results || []);
+    const academics = await loadStudentAcademics(env.DB, withItems.map((o) => o.student_id));
+    const orders = withItems.map((o) => ({ ...o, ...academicFields(academics, o.student_id) }));
     const top = await getTopSpenders(env.DB, { limit: 50, full: true });
     return successResponse({ orders, topSpenders: top, generatedAt: Date.now(), truncated: orders.length >= 20000 }, 200, noStore);
   } catch (err) {

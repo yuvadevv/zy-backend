@@ -87,7 +87,7 @@ referralsRouter.get('/leaderboard', async (request, env) => {
     const limit = url.searchParams.get('limit') || '50';
 
     const leaderboard = await getReferralLeaderboard(env.DB, type, limit);
-    return successResponse({ type, leaderboard }, 200);
+    return successResponse({ type, leaderboard }, 200, { 'Cache-Control': 'public, s-maxage=30, stale-while-revalidate=120' });
   } catch (err) {
     console.error('Failed to fetch leaderboard:', err);
     return errorResponse('SERVER_ERROR', 'Failed to load leaderboard', 500);
