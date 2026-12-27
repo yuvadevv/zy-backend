@@ -1,5 +1,6 @@
 import { jwtVerify, createRemoteJWKSet } from 'jose';
 import { errorResponse } from '../utils/response.js';
+import { checkStudentAccess } from './deviceGuard.js';
 
 let jwksCache = null;
 const activeThrottle = new Map();
@@ -95,6 +96,12 @@ export async function verifyAuth(request, env) {
         .bind(userId, payload.email || '', displayName, Date.now())
         .run()
         .catch(() => {});
+    }
+
+    // Blocked accounts are refused, and one device making many new accounts gets them all blocked.
+    const access = await checkStudentAccess(env, userId, request.headers.get('X-Device-Id'));
+    if (access.blocked) {
+      return { error: errorResponse('ACCOUNT_BLOCKED', 'This account has been blocked. If you think this is a mistake, contact BLINTZY support.', 403) };
     }
 
     // Only a verified e-mail may be used to claim existing data (account re-linking, vendor lookup by e-mail).

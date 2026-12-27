@@ -70,7 +70,8 @@ import {
 } from './admin/representatives.js';
 import { handleMoneySummary, handleMoneyOrders, handleMoneyPayouts, handleCreatePayout, handleVoidPayout, handleSetPlatformFee } from './admin/foodMoney.js';
 import { handleGetFoodPaymentAccount, handlePutFoodPaymentAccount, handleTestFoodPaymentAccount, handleDeleteFoodPaymentAccount } from './admin/foodPaymentAccount.js';
-import { handleAdminGetReferrals, handleAdminGetReferralStats, handleAdminGetCoins, handleAdminUpdateCoinSettings, handleAdminAdjustCoins } from './admin/referrals.js';
+import { handleGetDeviceLimit, handleSetDeviceLimit } from './admin/security.js';
+import { handleAdminGetReferrals, handleAdminGetReferralStats, handleAdminGetCoins, handleAdminUpdateCoinSettings, handleAdminAdjustCoins, handleAdminUpdateReferral, handleAdminDeleteReferral, handleAdminCreateReferral, handleAdminGetBoard, handleAdminSetBoardEntry } from './admin/referrals.js';
 import {
   handleAdminGetFoodOverview,
   handleAdminGetFoodVendors,
@@ -250,6 +251,10 @@ adminRouter.patch('/admins/:id', perm('admins.manage'), (req, env, ctx) => handl
 
 // Users
 adminRouter.patch('/users/:id/credentials', perm('users.edit'), (req, env, ctx) => handleUpdateUserCredentials(req, env, ctx, req.params.id));
+adminRouter.get('/users/suspicious-devices', perm('users.edit'), async (req, env) => {
+  const { listSuspiciousDevices } = await import('../middleware/deviceGuard.js');
+  return successResponse({ devices: await listSuspiciousDevices(env, 2) });
+});
 adminRouter.patch('/users/:id/status', perm('users.edit'), (req, env, ctx) => handlePatchUserStatus(req, env, ctx, req.params.id));
 adminRouter.get('/users/:id/details', perm('users.view'), (req, env, ctx) => handleGetUserDetails(req, env, ctx, req.params.id));
 adminRouter.get('/users/:id', perm('users.view'), (req, env, ctx) => handleGetUserById(req, env, ctx, req.params.id));
@@ -347,6 +352,13 @@ adminRouter.post('/vendors', perm('vendors.edit'), handleAdminPostVendor);
 
 // Audit & Content & Exports
 adminRouter.get('/referrals', perm('users.view'), handleAdminGetReferrals);
+adminRouter.get('/security/device-limit', perm('settings.manage'), handleGetDeviceLimit);
+adminRouter.put('/security/device-limit', perm('settings.manage'), handleSetDeviceLimit);
+adminRouter.get('/referrals/board', perm('users.view'), handleAdminGetBoard);
+adminRouter.put('/referrals/board/:studentId', perm('settings.manage'), (req, env, ctx) => handleAdminSetBoardEntry(req, env, ctx, req.params.studentId));
+adminRouter.post('/referrals', perm('settings.manage'), handleAdminCreateReferral);
+adminRouter.patch('/referrals/:id', perm('settings.manage'), (req, env, ctx) => handleAdminUpdateReferral(req, env, ctx, req.params.id));
+adminRouter.delete('/referrals/:id', perm('settings.manage'), (req, env, ctx) => handleAdminDeleteReferral(req, env, ctx, req.params.id));
 adminRouter.get('/referrals/stats', perm('analytics.view'), handleAdminGetReferralStats);
 adminRouter.get('/referrals/coins', perm('users.view'), handleAdminGetCoins);
 adminRouter.put('/referrals/coins/settings', perm('settings.manage'), handleAdminUpdateCoinSettings);

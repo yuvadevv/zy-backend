@@ -158,7 +158,7 @@ export default {
     if (request.method === 'OPTIONS') {
       const preflight = new Headers({
         'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
-        'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Requested-With, Cookie, X-Vendor-ID',
+        'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Requested-With, Cookie, X-Vendor-ID, X-Device-Id',
         'Access-Control-Max-Age': '86400',
       });
       applyCors(preflight, origin, env);
@@ -209,7 +209,7 @@ export default {
     // 4. Inject CORS headers on final response
     const corsHeaders = new Headers(response.headers);
     corsHeaders.set('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
-    corsHeaders.set('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With, Cookie, X-Vendor-ID');
+    corsHeaders.set('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With, Cookie, X-Vendor-ID, X-Device-Id');
     applyCors(corsHeaders, origin, env);
     for (const [k, v] of Object.entries(SECURITY_HEADERS)) if (!corsHeaders.has(k)) corsHeaders.set(k, v);
 
