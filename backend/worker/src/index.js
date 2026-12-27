@@ -141,6 +141,16 @@ const ensureDefaultBanners = async (env) => {
 };
 
 import { applyCors } from './config/cors.js';
+import { hit, limitFor } from './utils/rateLimit.js';
+
+const SECURITY_HEADERS = {
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'DENY',
+  'Referrer-Policy': 'no-referrer',
+  'Strict-Transport-Security': 'max-age=63072000; includeSubDomains',
+  'Cross-Origin-Resource-Policy': 'cross-origin',
+  'Permissions-Policy': 'camera=(), microphone=(), geolocation=()',
+};
 
 export default {
   async fetch(request, env, ctx) {
@@ -153,6 +163,23 @@ export default {
       });
       applyCors(preflight, origin, env);
       return new Response(null, { headers: preflight });
+    }
+
+    // Flood / brute-force guard (per account when signed in, per IP otherwise)
+    const pathname = new URL(request.url).pathname;
+    const lim = limitFor(request, pathname);
+    if (lim) {
+      const r = hit(lim.key, lim.limit, lim.windowMs);
+      if (!r.ok) {
+        const h = new Headers({ 'Content-Type': 'application/json', 'Retry-After': String(r.retryAfter) });
+        applyCors(h, origin, env);
+        return new Response(JSON.stringify({ success: false, error: { code: 'RATE_LIMITED', message: 'Too many requests. Please slow down and try again in a moment.' } }), { status: 429, headers: h });
+      }
+    }
+
+    // API docs reveal every route: only on a developer machine
+    if (env.ENVIRONMENT !== 'development' && (pathname === '/' || pathname === '/docs' || pathname.startsWith('/api/docs'))) {
+      return new Response(JSON.stringify({ success: false, error: { code: 'NOT_FOUND', message: 'Not found' } }), { status: 404, headers: { 'Content-Type': 'application/json' } });
     }
 
     // 2. Ensure initial defaults (skipped in pre-migrated staging to avoid ~100 cold-start D1 REST queries)
@@ -184,6 +211,7 @@ export default {
     corsHeaders.set('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
     corsHeaders.set('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With, Cookie, X-Vendor-ID');
     applyCors(corsHeaders, origin, env);
+    for (const [k, v] of Object.entries(SECURITY_HEADERS)) if (!corsHeaders.has(k)) corsHeaders.set(k, v);
 
     return new Response(response.body, {
       status: response.status,

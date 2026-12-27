@@ -297,6 +297,51 @@ export async function handleAdminPatchFoodVendorStatus(request, env, context, ve
 }
 
 // 5. Central Order Management (Paginated, Filtered)
+
+// Branch, year, section, block and roll number of the students behind a set of orders (looked up live, so old orders get them too)
+export async function loadStudentAcademics(db, studentIds) {
+  const ids = [...new Set((studentIds || []).filter(Boolean))];
+  const out = new Map();
+  if (!ids.length) return out;
+  const sql = (withType, ph) => `
+        SELECT s.id, s.roll_number, ${withType ? 's.user_type,' : ''} b.name AS branch_name, ay.label AS year_label, sec.name AS section_name, bl.name AS block_name
+        FROM students s
+        LEFT JOIN branches b ON s.branch_id = b.id
+        LEFT JOIN academic_years ay ON s.study_year_id = ay.id
+        LEFT JOIN sections sec ON s.section = sec.id
+        LEFT JOIN blocks bl ON s.block_id = bl.id
+        WHERE s.id IN (${ph})`;
+  try {
+    for (let i = 0; i < ids.length; i += 80) {
+      const chunk = ids.slice(i, i + 80);
+      const ph = chunk.map(() => '?').join(',');
+      let results;
+      try {
+        ({ results } = await db.prepare(sql(true, ph)).bind(...chunk).all());
+      } catch {
+        // older schema without students.user_type
+        ({ results } = await db.prepare(sql(false, ph)).bind(...chunk).all());
+      }
+      for (const r of results || []) out.set(r.id, r);
+    }
+  } catch (e) {
+    console.warn('loadStudentAcademics failed (non-fatal):', e?.message);
+  }
+  return out;
+}
+export function academicFields(map, studentId) {
+  const a = map.get(studentId) || {};
+  return {
+    student_roll_number: a.roll_number || '',
+    student_branch: a.branch_name || '',
+    student_year: a.year_label || '',
+    student_section: a.section_name || '',
+    student_block: a.block_name || '',
+    is_faculty: a.user_type === 'faculty',
+    ...(a.user_type === 'faculty' ? { student_year: '', student_section: '' } : {}),
+  };
+}
+
 export async function handleAdminGetFoodOrders(request, env, context) {
   try {
     await ensureFoodTables(env.DB);
@@ -408,8 +453,10 @@ export async function handleAdminGetFoodOrders(request, env, context) {
         itemsByOrder.get(it.order_id).push(it);
       }
     }
+    const academics = await loadStudentAcademics(env.DB, pageRows.map((o) => o.student_id));
     const orders = pageRows.map((o) => ({
       ...o,
+      ...academicFields(academics, o.student_id),
       student_phone: o.student_phone || '',
       // Counter staff see the 6-digit code so they can match it against what the student shows
       items: itemsByOrder.get(o.id) || []
@@ -454,9 +501,11 @@ export async function handleAdminGetFoodOrderById(request, env, context, orderId
 
     const items = await env.DB.prepare(`SELECT * FROM food_order_items WHERE order_id = ?`).bind(orderId).all();
 
+    const academics = await loadStudentAcademics(env.DB, [order.student_id]);
     return successResponse({
       order: {
         ...order,
+        ...academicFields(academics, order.student_id),
         student_phone: order.student_phone || '',
         items: items.results || []
       }

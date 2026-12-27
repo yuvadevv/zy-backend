@@ -71,7 +71,7 @@ async function requireStudentAuth(request, env, context) {
   if (authHeader && env.ENVIRONMENT === 'development') {
     if (authHeader === 'Bearer dev_test' || authHeader.startsWith('Bearer test_student_') || authHeader === 'Bearer cba45b3c-f723-4284-b86b-81b395908c12') {
       const sId = authHeader.replace('Bearer ', '');
-      context.user = { id: sId, email: `${sId}@campus.edu` };
+      context.user = { id: sId, email: `${sId}@campus.edu`, emailVerified: true };
       context.userId = sId;
       return;
     }
@@ -110,7 +110,7 @@ async function requireFoodVendorAuth(request, env, context) {
     } else {
       // Fallback: verify Supabase JWT via verifyAuth and match against food_vendors
       const userAuth = await verifyAuth(request, env);
-      if (!userAuth.error && userAuth.context?.user?.email) {
+      if (!userAuth.error && userAuth.context?.user?.email && userAuth.context.user.emailVerified) {
         const fv = await env.DB.prepare(
           `SELECT id, name, vendor_type, status FROM food_vendors WHERE LOWER(owner_email) = LOWER(?) AND status = 'active' LIMIT 1`
         ).bind(userAuth.context.user.email).first().catch(() => null);
