@@ -52,10 +52,8 @@ export async function handlePostOrder(request, env, context) {
       const assignedVendor = await env.DB.prepare(
         `SELECT id, name, status FROM vendors WHERE fulfilment_mode = ? AND status = 'active' LIMIT 1`
       ).bind(fulfilmentMode).first();
-      if (!assignedVendor) {
-        return errorResponse('VENDOR_UNAVAILABLE', `The selected printing service (${fulfilmentMode}) is currently unavailable.`, 503);
-      }
-      routedVendorId = assignedVendor.id;
+      // No vendor is required: with none assigned the order goes straight to the admin Orders list (admin can assign a vendor later).
+      routedVendorId = assignedVendor ? assignedVendor.id : null;
       if (fulfilmentMode === 'quick_print') {
         pickupLocation = 'Campus Quick Print — Campus Xerox Shop';
       } else if (fulfilmentMode === 'ravi_xerox') {
