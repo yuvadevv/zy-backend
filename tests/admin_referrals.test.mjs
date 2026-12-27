@@ -88,7 +88,7 @@ test('delete removes it and takes coins back', async () => {
 });
 
 // ---- leaderboard editing ----
-import { handleAdminGetBoard, handleAdminSetBoardEntry, scoreForPosition } from '../backend/worker/src/routes/admin/referrals.js';
+import { handleAdminGetBoard, handleAdminSetBoardEntry, placeAtPosition } from '../backend/worker/src/routes/admin/referrals.js';
 import { getReferralLeaderboard } from '../backend/worker/src/services/referralService.js';
 const put = async (sid, b) => (await handleAdminSetBoardEntry(new Request('http://t/x', { method: 'PUT', body: JSON.stringify(b) }), env, ctx, sid)).json();
 const boardNow = async () => (await (await handleAdminGetBoard(new Request('http://t/x'), env)).json()).data.board;
@@ -119,9 +119,27 @@ test('board: set a position and the count follows', async () => {
   await put('s_x3', { reset: true });
 });
 
-test('scoreForPosition handles tied neighbours', () => {
-  assert.equal(scoreForPosition([{ score: 5 }, { score: 5 }], 2), null);
-  assert.equal(scoreForPosition([{ score: 5 }, { score: 3 }], 2), 3);
-  assert.equal(scoreForPosition([{ score: 5 }], 1), 6);
-  assert.equal(scoreForPosition([{ score: 5 }, { score: 3 }], 9), 2);
+test('board: any position works, even between two people with the same count', async () => {
+  // x4 refers x1: x3 and x4 are now tied on 1 referral
+  ex("INSERT INTO referrals (id, referrer_id, referred_id, referral_code, status, created_at, updated_at) VALUES (?,?,?,?,?,?,?)", 'r_x1', 's_x4', 's_x1', 'Cx4', 'pending', now + 50, now);
+  const base = (await boardNow()).map((r) => r.roll_number + ':' + r.shown_count);
+  assert.deepEqual(base, ['RX1:3', 'RX2:2', 'RX3:1', 'RX4:1']);
+  // put x2 at position 3: right between the tied x3 and x4 (the case that used to be refused)
+  const r = await put('s_x2', { position: 3 });
+  assert.equal(r.error, undefined); assert.equal(r.data.entry.rank, 3);
+  assert.deepEqual((await boardNow()).map((r) => r.roll_number), ['RX1', 'RX3', 'RX2', 'RX4']);
+  // and the other places
+  assert.equal((await put('s_x2', { position: 4 })).data.entry.rank, 4);
+  assert.equal((await put('s_x2', { position: 2 })).data.entry.rank, 2);
+  assert.equal((await put('s_x2', { position: 1 })).data.entry.rank, 1);
+  assert.equal((await put('s_x4', { position: 9 })).data.entry.rank, 4); // beyond the end = last
+  for (const id of ['s_x2', 's_x4']) await put(id, { reset: true });
+  assert.deepEqual((await boardNow()).map((r) => r.roll_number), ['RX1', 'RX2', 'RX3', 'RX4']);
+});
+
+test('placeAtPosition picks a count and a spot', () => {
+  assert.equal(placeAtPosition([{ score: 5 }], 1).score, 6);
+  const mid = placeAtPosition([{ score: 5, first_at: 10 }, { score: 5, first_at: 20 }], 2);
+  assert.equal(mid.score, 5); assert.equal(mid.pin, 15);
+  assert.equal(placeAtPosition([{ score: 5, first_at: 10 }, { score: 3, first_at: 20 }], 2).score, 3);
 });

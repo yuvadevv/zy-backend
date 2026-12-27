@@ -362,8 +362,10 @@ let boardTableReady = false;
 export async function ensureBoardTable(db) {
   if (boardTableReady) return;
   await db.prepare(`CREATE TABLE IF NOT EXISTS referral_board_adjustments (
-    student_id TEXT PRIMARY KEY, delta INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL, updated_by TEXT
+    student_id TEXT PRIMARY KEY, delta INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL, updated_by TEXT, pin_at REAL
   )`).bind().run();
+  // older copies of the table were made without pin_at
+  try { await db.prepare('ALTER TABLE referral_board_adjustments ADD COLUMN pin_at REAL').bind().run(); } catch { /* already there */ }
   boardTableReady = true;
 }
 
@@ -380,8 +382,9 @@ export async function loadConnectorsBoard(db) {
     WHERE r.status != 'reversed'
     GROUP BY s.id, s.name, s.roll_number, s.user_type, c.name, b.name
   `).bind().all();
-  const adj = await db.prepare('SELECT student_id, delta FROM referral_board_adjustments WHERE delta != 0').bind().all();
+  const adj = await db.prepare('SELECT student_id, delta, pin_at FROM referral_board_adjustments WHERE delta != 0').bind().all();
   const delta = new Map((adj.results || []).map((a) => [a.student_id, Number(a.delta) || 0]));
+  const pins = new Map((adj.results || []).map((a) => [a.student_id, a.pin_at === null || a.pin_at === undefined ? null : Number(a.pin_at)]));
   const byId = new Map();
   for (const r of real.results || []) byId.set(r.student_id, { ...r, real_count: Number(r.real_count) || 0 });
   // people with an adjustment but no referrals yet still appear
@@ -396,12 +399,14 @@ export async function loadConnectorsBoard(db) {
   }
   const rows = [...byId.values()].map((r) => {
     const d = delta.get(r.student_id) || 0;
-    return { ...r, delta: d, score: Math.max(0, r.real_count + d), adjusted: d !== 0 };
+    return { ...r, delta: d, score: Math.max(0, r.real_count + d), adjusted: d !== 0, pin: pins.get(r.student_id) ?? null };
   }).filter((r) => r.score > 0 || r.adjusted);
+  // Among people with the same count: earliest first. An admin-set person uses the spot the admin picked (pin),
+  // or wins the tie if no spot was picked.
+  const key = (r) => (r.adjusted ? (r.pin ?? -1) : (r.first_at ?? 0));
   rows.sort((a, b) =>
     b.score - a.score ||
-    (b.adjusted ? 1 : 0) - (a.adjusted ? 1 : 0) || // an admin-set person wins ties
-    (a.first_at ?? 0) - (b.first_at ?? 0) ||
+    key(a) - key(b) ||
     String(a.student_name || '').localeCompare(String(b.student_name || '')));
   rows.forEach((r, i) => { r.rank = i + 1; });
   return rows;

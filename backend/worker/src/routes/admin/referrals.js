@@ -395,16 +395,21 @@ export async function handleAdminGetBoard(request, env) {
   }
 }
 
-/** The shown count that puts a person at 1-based `position`, given everyone else. null = impossible (tied neighbours). */
-export function scoreForPosition(others, position) {
+const sortKey = (r) => (r.adjusted ? (r.pin ?? -1) : (r.first_at ?? 0));
+
+/**
+ * How to put a person at 1-based `position`, given everyone else (already ranked): { score, pin }.
+ * `pin` is the spot inside a group with the same count, so any position works, even between two tied people.
+ */
+export function placeAtPosition(others, position) {
   const p = Math.max(1, Math.floor(position));
-  if (!others.length) return 1;
-  if (p === 1) return others[0].score + 1;
-  if (p > others.length) { const last = others[others.length - 1].score; return last > 0 ? last - 1 : null; } // last place
-  const above = others[p - 2].score;
-  const below = others[p - 1].score;
-  if (below >= above) return null; // two people tied right here, nothing fits between them
-  return below; // equal to the person pushed down: an admin-set person wins ties
+  if (!others.length) return { score: 1, pin: null };
+  if (p === 1) return { score: others[0].score + 1, pin: null };
+  const above = others[Math.min(p, others.length + 1) - 2];
+  const below = others[p - 1]; // undefined when going last
+  if (!below) return { score: above.score, pin: sortKey(above) + 1 };
+  if (above.score > below.score) return { score: below.score, pin: sortKey(below) - 1 };
+  return { score: above.score, pin: (sortKey(above) + sortKey(below)) / 2 }; // tied neighbours: slot in between
 }
 
 /** PUT /api/admin/referrals/board/:studentId  { count?: number } or { position?: number } or { reset: true } */
@@ -421,6 +426,7 @@ export async function handleAdminSetBoardEntry(request, env, context, studentId)
     }
 
     let target;
+    let pin = null;
     if (body.reset === true) target = realCount;
     else if (body.count !== undefined && body.count !== '') {
       target = Number(body.count);
@@ -429,16 +435,16 @@ export async function handleAdminSetBoardEntry(request, env, context, studentId)
       const pos = Number(body.position);
       if (!Number.isInteger(pos) || pos < 1 || pos > 1000) return errorResponse('BAD_REQUEST', 'Position must be a whole number from 1', 400);
       const others = board.filter((r) => r.student_id !== studentId);
-      target = scoreForPosition(others, pos);
-      if (target === null) return errorResponse('CONFLICT', 'That position sits between two people with the same count. Set a count instead.', 409);
+      const placed = placeAtPosition(others, pos);
+      target = placed.score; pin = placed.pin;
     } else return errorResponse('BAD_REQUEST', 'Send a count, a position or reset', 400);
 
     const delta = target - realCount;
     const now = Date.now();
     if (delta === 0) await env.DB.prepare('DELETE FROM referral_board_adjustments WHERE student_id = ?').bind(studentId).run();
-    else await env.DB.prepare(`INSERT INTO referral_board_adjustments (student_id, delta, updated_at, updated_by) VALUES (?, ?, ?, ?)
-      ON CONFLICT(student_id) DO UPDATE SET delta = excluded.delta, updated_at = excluded.updated_at, updated_by = excluded.updated_by`)
-      .bind(studentId, delta, now, context.admin.id).run();
+    else await env.DB.prepare(`INSERT INTO referral_board_adjustments (student_id, delta, updated_at, updated_by, pin_at) VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(student_id) DO UPDATE SET delta = excluded.delta, updated_at = excluded.updated_at, updated_by = excluded.updated_by, pin_at = excluded.pin_at`)
+      .bind(studentId, delta, now, context.admin.id, pin).run();
     await audit(env, context, 'BOARD_EDIT', studentId, { real_count: realCount, shown_count: target, delta });
 
     const after = (await loadConnectorsBoard(env.DB)).find((r) => r.student_id === studentId);
