@@ -1,4 +1,6 @@
 import { ensureMoneySchema } from '../services/foodMoneyService.js';
+import { ensureCoinSchema } from '../services/coinService.js';
+import { ensureFoodCouponSchema } from '../services/foodCouponService.js';
 import { successResponse, errorResponse } from '../utils/response.js';
 import { ensureFoodTables, invalidateFoodProductsCache } from './food.js';
 import { logAdminFoodAudit, loadStudentAcademics, academicFields } from './admin/food.js';
@@ -204,6 +206,7 @@ export async function handleAdminKreyaOrders(request, env) {
     await ensureMoneySchema(env.DB);
     await ensureFoodTables(env.DB);
     await ensurePickupSlotSchema(env.DB);
+    try { await ensureMoneySchema(env.DB); await ensureFoodCouponSchema(env.DB); await ensureCoinSchema(env.DB); } catch { /* optional */ }
     const url = new URL(request.url);
     const page = Math.max(1, parseInt(url.searchParams.get('page') || '1', 10));
     const limit = Math.max(1, Math.min(100, parseInt(url.searchParams.get('limit') || '25', 10)));
@@ -212,7 +215,8 @@ export async function handleAdminKreyaOrders(request, env) {
     const [rows, sum] = await Promise.all([
       env.DB.prepare(`SELECT o.id, o.order_number, o.token_number, o.student_id, o.student_name, o.student_phone, o.vendor_id, o.vendor_name,
           o.payment_method, o.payment_status, o.order_status, o.subtotal, o.discount, o.grand_total, o.pickup_slot_label,
-          o.created_at, o.collected_at ${base} ORDER BY o.created_at DESC LIMIT ? OFFSET ?`).bind(...params, limit, (page - 1) * limit).all(),
+          o.created_at, o.collected_at, COALESCE(o.coins_used,0) AS coins_used, COALESCE(o.coin_discount,0) AS coin_discount, COALESCE(o.stall_coupon_cost,0) AS stall_coupon_cost,
+          COALESCE(o.coupon_code, (SELECT r.code FROM food_coupon_redemptions r WHERE r.checkout_id = o.checkout_id LIMIT 1)) AS coupon_code ${base} ORDER BY o.created_at DESC LIMIT ? OFFSET ?`).bind(...params, limit, (page - 1) * limit).all(),
       env.DB.prepare(`SELECT COUNT(*) AS total, COALESCE(SUM(CASE WHEN o.payment_status='paid' AND o.order_status!='cancelled' THEN o.grand_total - o.platform_fee ELSE 0 END),0) AS revenue,
           SUM(CASE WHEN o.payment_status='paid' AND o.order_status IN ('confirmed','preparing','ready','ready_for_pickup') THEN 1 ELSE 0 END) AS active,
           SUM(CASE WHEN o.order_status='collected' THEN 1 ELSE 0 END) AS collected,

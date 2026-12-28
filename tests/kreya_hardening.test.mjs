@@ -11,6 +11,8 @@ function makeDB() {
   const sql = new DatabaseSync(':memory:');
   const raw = fs.readFileSync(new URL('../schema_utf8.sql', import.meta.url), 'utf8').replace(/^\uFEFF/, '').split(/\r?\n/).slice(1).join('\n');
   for (const stmt of raw.split(/\n(?=CREATE (?:TABLE|INDEX|UNIQUE INDEX|VIEW|TRIGGER) )/)) { try { sql.exec(stmt.trim()); } catch { /* stale dump bits */ } }
+  // these tests were written around a flat ₹2 fee; the real default is now ₹4.9 (see platform_fee.test.mjs)
+  try { sql.exec("INSERT OR REPLACE INTO platform_settings (setting_key, setting_value, updated_at) VALUES ('food_platform_fee', '2', 0)"); } catch { /* ignore */ }
   const wrap = (stmt, params = []) => ({
     bind: (...p) => wrap(stmt, p),
     async first() { return stmt.get(...params) ?? null; },

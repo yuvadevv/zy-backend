@@ -10,6 +10,8 @@ function makeDB() {
   const sql = new DatabaseSync(':memory:');
   const raw = fs.readFileSync(new URL('../schema_utf8.sql', import.meta.url), 'utf8').replace(/^\uFEFF/, '').split(/\r?\n/).slice(1).join('\n');
   for (const stmt of raw.split(/\n(?=CREATE (?:TABLE|INDEX|UNIQUE INDEX|VIEW|TRIGGER) )/)) { try { sql.exec(stmt.trim()); } catch { /* stale dump bits */ } }
+  // these tests were written around a flat ₹2 fee; the real default is now ₹4.9 (see platform_fee.test.mjs)
+  try { sql.exec("INSERT OR REPLACE INTO platform_settings (setting_key, setting_value, updated_at) VALUES ('food_platform_fee', '2', 0)"); } catch { /* ignore */ }
   const wrap = (stmt, params = []) => ({
     bind: (...p) => wrap(stmt, p),
     async first() { return stmt.get(...params) ?? null; },
@@ -116,6 +118,19 @@ test('money: fee, stall earnings, BLINTZY share, payouts and security', async ()
   const juice = sum.stalls.find((s) => s.vendorId === other); // juice 50 with JUICE5 (stall coupon) + fee 2 => paid 47, earns 45, keeps 2
   assert.equal(juice.stallEarns, 45); assert.equal(juice.blintzyKeeps, 2);
   assert.equal(sum.totals.blintzyKeeps, 4); assert.equal(sum.platformFee, 2);
+  // coins: a student who burns 30 coins at the dosa stall shows up as "coins used" for that stall only (stall still earns 180)
+  assert.equal(dosa.coinsUsed, 0);
+  d.prepare("UPDATE food_orders SET coins_used = 30, coin_discount = 30 WHERE vendor_id = ?").run(vend);
+  const withCoins = (await get(handleMoneySummary, staffA)).data;
+  assert.equal(withCoins.stalls[0].coinsUsed, 30); assert.equal(withCoins.stalls[0].coinValue, 30); assert.equal(withCoins.stalls[0].coinOrders, 1); assert.equal(withCoins.totals.coinsUsed, 30);
+  assert.equal(withCoins.stalls[0].stallEarns, 180);
+  assert.equal((await get(handleMoneyOrders, staffA)).data.orders[0].coinsUsed, 30);
+  d.prepare("UPDATE food_orders SET coins_used = 0, coin_discount = 0 WHERE vendor_id = ?").run(vend);
+  // coupons: the stall sees the code, the value and who pays for it
+  assert.equal(dosa.couponValue, 20); assert.equal(dosa.couponByStall, 20); assert.equal(dosa.couponByBlintzy, 0); assert.equal(dosa.couponOrders, 1);
+  const lg = (await get(handleMoneyOrders, staffA)).data.orders[0];
+  assert.equal(lg.couponValue, 20); assert.equal(lg.couponPaidBy, 'stall'); assert.ok(lg.couponCode, 'coupon code missing from the ledger');
+  assert.ok(d.prepare("SELECT coupon_code FROM food_orders WHERE vendor_id = ?").get(vend).coupon_code, 'coupon code must be saved on the order itself');
   // staff A sees only their own stall, even when asking for another
   sum = (await get(handleMoneySummary, staffA)).data; assert.deepEqual(sum.stalls.map((s) => s.vendorId), [vend]); assert.equal(sum.canPayout, false);
   let res = await handleMoneySummary(new Request(`http://t/x?vendorId=${other}`), env, staffA); assert.equal(res.status, 403);

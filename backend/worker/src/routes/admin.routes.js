@@ -68,7 +68,7 @@ import {
   handlePatchRepresentativeStatus, handleDeleteRepresentative, handleResetRepresentativePassword,
   handleGetRepresentativeScopes, handlePostRepresentativeScope, handleDeleteRepresentativeScope
 } from './admin/representatives.js';
-import { handleMoneySummary, handleMoneyOrders, handleMoneyPayouts, handleCreatePayout, handleVoidPayout, handleSetPlatformFee } from './admin/foodMoney.js';
+import { handleMoneySummary, handleMoneyOrders, handleMoneyPayouts, handleCreatePayout, handleVoidPayout, handleSetPlatformFee, handleGetPlatformFee } from './admin/foodMoney.js';
 import { handleGetFoodPaymentAccount, handlePutFoodPaymentAccount, handleTestFoodPaymentAccount, handleDeleteFoodPaymentAccount } from './admin/foodPaymentAccount.js';
 import { handleGetDeviceLimit, handleSetDeviceLimit } from './admin/security.js';
 import { handleAdminGetReferrals, handleAdminGetReferralStats, handleAdminGetCoins, handleAdminUpdateCoinSettings, handleAdminAdjustCoins, handleAdminUpdateReferral, handleAdminDeleteReferral, handleAdminCreateReferral, handleAdminGetBoard, handleAdminSetBoardEntry } from './admin/referrals.js';
@@ -732,6 +732,7 @@ adminRouter.get('/food/money/orders', fperm('*'), handleMoneyOrders);
 adminRouter.get('/food/money/payouts', fperm('*'), handleMoneyPayouts);
 adminRouter.post('/food/money/payouts', fperm('*'), handleCreatePayout);
 adminRouter.post('/food/money/payouts/:id/void', fperm('*'), (req, env, ctx) => handleVoidPayout(req, env, ctx, req.params.id));
+adminRouter.get('/food/money/fee', fperm('*'), handleGetPlatformFee);
 adminRouter.put('/food/money/fee', fperm('*'), handleSetPlatformFee);
 adminRouter.get('/food/coupons', fperm(['inventory','vendors']), handleListFoodCouponsAdmin);
 adminRouter.post('/food/coupons', fperm(['inventory','vendors']), handleCreateFoodCoupon);
