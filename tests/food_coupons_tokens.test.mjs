@@ -95,10 +95,10 @@ test('coupons, stall tokens and stock', async () => {
   assert.equal(d.prepare("SELECT used_count FROM food_coupons WHERE code='DOSA20'").get().used_count, 1);
   // stock dropped
   assert.equal(d.prepare('SELECT stock FROM food_menu_items WHERE id=?').get(dosa).stock, 10);
-  // no stall code => classic token
+  // a fest stall made without a number is numbered automatically (F-08 after F-07), so its tokens carry that number
   r = await call('POST', '/api/food/orders/create', { token: S2, body: { items: [{ productId: juice, quantity: 1 }], paymentMethod: 'ONLINE_UPI', couponCode: 'JUICE5', idempotencyKey: 'c3', pickupSlot: { type: 'quick', minutes: 15 } } });
   assert.ok(r.status < 300, JSON.stringify(r.json));
-  assert.match(d.prepare('SELECT token_number FROM food_orders ORDER BY created_at DESC LIMIT 1').get().token_number, /^F-\d+$/);
+  assert.match(d.prepare('SELECT token_number FROM food_orders ORDER BY created_at DESC LIMIT 1').get().token_number, /^F-08-001$/);
 });
 
 test('money: fee, stall earnings, BLINTZY share, payouts and security', async () => {

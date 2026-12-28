@@ -125,6 +125,17 @@ export async function handleAdminKreyaOverview(request, env) {
   }
 }
 
+/** Stall numbers (F-01, F-02 …) must be unique: they are the front of every order token, so two stalls sharing one would hand out the same tokens. */
+async function stallCodeTaken(db, code, exceptId = null) {
+  const row = await db.prepare("SELECT id FROM food_vendors WHERE UPPER(stall_code) = ? AND id != ? AND COALESCE(status,'active') != 'archived' LIMIT 1").bind(String(code).toUpperCase(), exceptId || '').first();
+  return !!row;
+}
+async function nextStallCode(db) {
+  const rows = (await db.prepare("SELECT stall_code FROM food_vendors WHERE stall_code IS NOT NULL AND stall_code != ''").all()).results || [];
+  const max = rows.reduce((m, r) => { const n = /^F-(\d+)$/i.exec(String(r.stall_code))?.[1]; return n ? Math.max(m, Number(n)) : m; }, 0);
+  return `F-${String(max + 1).padStart(2, '0')}`;
+}
+
 export async function handleAdminKreyaCreateStall(request, env, context) {
   try {
     await ensureFoodTables(env.DB);
@@ -140,6 +151,8 @@ export async function handleAdminKreyaCreateStall(request, env, context) {
       if (v === null) return errorResponse('BAD_REQUEST', `Invalid value for ${k}`, 400);
       clean[k] = v;
     }
+    if (clean.stall_code && await stallCodeTaken(env.DB, clean.stall_code)) return errorResponse('CONFLICT', `Stall number ${clean.stall_code} is already used by another stall`, 409);
+    if (!clean.stall_code) clean.stall_code = await nextStallCode(env.DB);
     const id = `fv_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
     const email = String(body.email || '').trim().toLowerCase() || `${id}@kreya27.local`;
     const now = Date.now();
@@ -175,6 +188,7 @@ export async function handleAdminKreyaUpdateStall(request, env, context, id) {
       sets.push(`${k} = ?`); params.push(v === '' && ['banner_url', 'logo_url', 'stall_tagline', 'stall_cuisine', 'announcement', 'opening_hours'].includes(k) ? null : v);
     }
     if (!sets.length) return errorResponse('BAD_REQUEST', 'Nothing to update', 400);
+    if (body.stall_code && STALL_FIELDS.stall_code(body.stall_code) && await stallCodeTaken(env.DB, STALL_FIELDS.stall_code(body.stall_code), id)) return errorResponse('CONFLICT', 'That stall number is already used by another stall', 409);
     sets.push('updated_at = ?'); params.push(Date.now(), id);
     await env.DB.prepare(`UPDATE food_vendors SET ${sets.join(', ')} WHERE id = ?`).bind(...params).run();
     invalidateFoodProductsCache(); invalidateKreyaCache();

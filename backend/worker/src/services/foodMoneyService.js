@@ -9,6 +9,13 @@ async function runSafe(db, sql) { try { await db.prepare(sql).run(); } catch { /
 let ready = new WeakSet();
 export async function ensureMoneySchema(db) {
   if (ready.has(db)) return;
+  // fast path: everything already exists (the normal case) -> one cheap check instead of ~7 schema statements on every cold start
+  try {
+    await db.prepare('SELECT platform_fee, stall_coupon_cost, coupon_code FROM food_orders LIMIT 1').first();
+    await db.prepare('SELECT 1 AS x FROM food_payouts LIMIT 1').first();
+    await db.prepare('SELECT 1 AS x FROM platform_settings LIMIT 1').first();
+    ready.add(db); return;
+  } catch { /* something is missing: fall through and create it */ }
   await runSafe(db, 'ALTER TABLE food_orders ADD COLUMN platform_fee REAL NOT NULL DEFAULT 0');
   await runSafe(db, 'ALTER TABLE food_orders ADD COLUMN stall_coupon_cost REAL NOT NULL DEFAULT 0');
   await runSafe(db, 'ALTER TABLE food_orders ADD COLUMN coupon_code TEXT');
