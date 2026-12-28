@@ -162,7 +162,7 @@ export function computeCoinRedemption(settings, balance, payable, requestedCoins
   const total = Number(payable) || 0;
   if (total <= 1 || balance <= 0) return none;
   const maxDiscount = Math.min(total - 1, Math.floor((total * (settings.coin_max_percent || 0)) / 100));
-  const maxCoinsByCap = Math.floor(maxDiscount / value);
+  const maxCoinsByCap = Math.floor(maxDiscount / value + 1e-9); // +1e-9: 20 coins = ₹1 (0.05) must not lose a coin to float error
   const maxCoins = Math.max(0, Math.min(balance, maxCoinsByCap));
   const coins = Math.max(0, Math.min(maxCoins, Math.floor(Number(requestedCoins) >= 0 ? Number(requestedCoins) : maxCoins)));
   return { coins, discount: Math.round(coins * value * 100) / 100, maxCoins };

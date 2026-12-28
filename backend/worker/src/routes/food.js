@@ -1247,15 +1247,16 @@ export async function handleCreateFoodOrder(request, env, context) {
           payment_status, order_status, subtotal, discount, grand_total,
           pickup_otp, pickup_qr_secret, idempotency_key, razorpay_order_id,
           checkout_id, checkout_number, created_at, updated_at,
-          pickup_slot_id, pickup_slot_label, pickup_at, coins_used, coin_discount, platform_fee, stall_coupon_cost
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          pickup_slot_id, pickup_slot_label, pickup_at, coins_used, coin_discount, platform_fee, stall_coupon_cost, coupon_code
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).bind(
         internalOrderId, publicOrderNumber, tokenNumber, studentId, verifiedStudentName, verifiedStudentPhone,
         group.vendorId, group.vendorName, group.counterLocation, paymentMethod,
         initialPaymentStatus, initialOrderStatus, group.subtotal, group.discountTotal || 0, group.payableTotal,
         pickupOtp, pickupQrSecret, idempotencyKey ? `${idempotencyKey}_${group.vendorId}` : null, razorpayOrderId,
         internalCheckoutId, publicCheckoutNumber, now, now,
-        pickup.slotId, pickup.label, pickup.pickupAt, group.coinsUsed || 0, group.coinDiscount || 0, group.platformFee || 0, group.stallCouponCost || 0
+        pickup.slotId, pickup.label, pickup.pickupAt, group.coinsUsed || 0, group.coinDiscount || 0, group.platformFee || 0, group.stallCouponCost || 0,
+        (group.couponDiscount > 0 && couponEval?.coupon?.code) ? couponEval.coupon.code : null
       ));
 
       // Items for this vendor order

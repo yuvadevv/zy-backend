@@ -88,6 +88,13 @@ export async function handleVoidPayout(request, env, context, payoutId) {
   } catch (e) { return errorResponse('SERVER_ERROR', 'Could not cancel the payout', 500); }
 }
 
+export async function handleGetPlatformFee(request, env, context) {
+  try {
+    await ensureMoneySchema(env.DB);
+    return successResponse({ fee: await getPlatformFee(env.DB), canEdit: isOwner(context.admin) });
+  } catch (e) { return errorResponse('SERVER_ERROR', 'Could not load the fee', 500); }
+}
+
 export async function handleSetPlatformFee(request, env, context) {
   try {
     if (!isOwner(context.admin)) return errorResponse('FORBIDDEN', 'Only the owner can change the fee', 403);

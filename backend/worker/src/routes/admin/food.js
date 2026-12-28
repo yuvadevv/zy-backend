@@ -3,7 +3,9 @@ import { ensureFoodTables, invalidateFoodProductsCache, getItemRatingMap } from 
 import { sendUnifiedNotification } from '../../services/notificationService.js';
 import { ensurePickupSlotSchema } from '../../services/foodPickupSlots.js';
 import { getFoodVendorScope } from '../../middleware/adminAuth.js';
-import { refundCoinsForOrder } from '../../services/coinService.js';
+import { refundCoinsForOrder, ensureCoinSchema } from '../../services/coinService.js';
+import { ensureMoneySchema } from '../../services/foodMoneyService.js';
+import { ensureFoodCouponSchema } from '../../services/foodCouponService.js';
 
 // Counter-scoped staff: SQL fragment + params restricting a vendor_id column to their counters
 function scopeSql(context, column = 'vendor_id') {
@@ -426,11 +428,14 @@ export async function handleAdminGetFoodOrders(request, env, context) {
 
     // Rows
     await ensurePickupSlotSchema(env.DB);
+    try { await ensureMoneySchema(env.DB); await ensureFoodCouponSchema(env.DB); await ensureCoinSchema(env.DB); } catch { /* optional */ }
     const dataSql = `
       SELECT id, order_number, token_number, pickup_otp, student_id, student_name, student_phone,
              vendor_id, vendor_name, counter_location, payment_method, payment_status,
              order_status, subtotal, discount, grand_total, created_at, updated_at, collected_at,
-             pickup_slot_id, pickup_slot_label, pickup_at
+             pickup_slot_id, pickup_slot_label, pickup_at,
+             COALESCE(coins_used,0) AS coins_used, COALESCE(coin_discount,0) AS coin_discount, COALESCE(stall_coupon_cost,0) AS stall_coupon_cost,
+             COALESCE(coupon_code, (SELECT r.code FROM food_coupon_redemptions r WHERE r.checkout_id = food_orders.checkout_id LIMIT 1)) AS coupon_code
       FROM food_orders
       WHERE ${whereClause}
       ORDER BY created_at DESC
