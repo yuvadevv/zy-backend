@@ -10,6 +10,7 @@ import {
 } from '../services/notificationService.js';
 import {
   handlePushSubscribe,
+  handlePushStatus,
   handlePushUnsubscribe,
   handleGetPushPreferences,
   handleUpdatePushPreferences,
@@ -101,6 +102,7 @@ notificationsRouter.patch('/read-all', async (request, env, context) => {
 
 // Student Push Notifications
 notificationsRouter.post('/push/subscribe', handlePushSubscribe);
+notificationsRouter.get('/push/status', handlePushStatus);
 notificationsRouter.post('/push/unsubscribe', handlePushUnsubscribe);
 notificationsRouter.get('/push/preferences', handleGetPushPreferences);
 notificationsRouter.put('/push/preferences', handleUpdatePushPreferences);

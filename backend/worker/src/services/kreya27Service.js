@@ -38,19 +38,26 @@ export const HOME_SECTIONS = [
   { id: 'share', title: 'Invite your gang' },
   { id: 'cta', title: 'Still hungry?' },
 ];
-export const DEFAULT_HOME = { sections: HOME_SECTIONS.map((s) => ({ ...s, enabled: true })), underPrice: 99, featuredIds: [], perSection: 4 };
+// Simple default: stalls come right after the deals, then a few focused dish rows. The repetitive rows start switched off.
+const DEFAULT_ON = ['pulse', 'deals', 'stalls', 'combos', 'bestsellers', 'scarcity', 'under', 'topfoodies', 'categories', 'share', 'cta'];
+const DEFAULT_OFF = ['featured', 'toprated', 'veg', 'catrails', 'trending'];
+export const DEFAULT_HOME = {
+  sections: [...DEFAULT_ON.map((id) => ({ ...HOME_SECTIONS.find((s) => s.id === id), enabled: true })), ...DEFAULT_OFF.map((id) => ({ ...HOME_SECTIONS.find((s) => s.id === id), enabled: false }))],
+  underPrice: 99, featuredIds: [], perSection: 4,
+};
 
 export function sanitizeHome(input) {
   const known = new Map(HOME_SECTIONS.map((s) => [s.id, s]));
   const seen = new Set();
   const sections = [];
-  for (const s of Array.isArray(input?.sections) ? input.sections : []) {
+  const saved = Array.isArray(input?.sections) && input.sections.length ? input.sections : DEFAULT_HOME.sections; // nothing saved yet: use the simple default order
+  for (const s of saved) {
     const base = known.get(s?.id);
     if (!base || seen.has(base.id)) continue;
     seen.add(base.id);
     sections.push({ id: base.id, title: clip(s.title, 40) || base.title, enabled: s.enabled === false ? false : true });
   }
-  for (const b of HOME_SECTIONS) if (!seen.has(b.id)) sections.push({ ...b, enabled: true }); // sections added later still appear
+  for (const b of HOME_SECTIONS) if (!seen.has(b.id)) sections.push({ ...b, enabled: !(saved === DEFAULT_HOME.sections && DEFAULT_OFF.includes(b.id)) }); // sections added later still appear
   const price = Math.round(Number(input?.underPrice));
   const per = Math.round(Number(input?.perSection));
   const ids = Array.isArray(input?.featuredIds) ? [...new Set(input.featuredIds.map((x) => clip(x, 60)).filter(Boolean))].slice(0, 12) : [];
@@ -66,6 +73,11 @@ export function sanitizeAccess(input) {
   const t = Number(input?.openAt);
   const openAt = Number.isFinite(t) && t > 1.5e12 && t < 4.2e12 ? Math.round(t) : base.openAt;
   return { mode, openAt, message: clip(input?.message, 160) };
+}
+
+export function sanitizePricing(input) {
+  const t = Number(input?.eventDayAt);
+  return { eventDayAt: Number.isFinite(t) && t > 1.5e12 && t < 4.2e12 ? Math.round(t) : null };
 }
 
 /** Is the fest closed to students right now? Local development is never locked (so the app can be previewed). */
@@ -88,6 +100,8 @@ export function sanitizeKreyaConfig(input = {}) {
     banners: [],
     home: sanitizeHome(input.home),
     access: sanitizeAccess(input.access),
+    // When the KREYA event-day prices start. Before this moment, dishes that have a pre-order price sell at it. null = not set.
+    pricing: sanitizePricing(input.pricing),
   };
   for (const d of Array.isArray(input.festDays) ? input.festDays.slice(0, 10) : []) {
     const date = clip(d?.date, 10);
@@ -273,9 +287,9 @@ export async function attachItems(db, orders) {
   const ids = orders.map((o) => o.id);
   for (let i = 0; i < ids.length; i += 80) {
     const chunk = ids.slice(i, i + 80);
-    const { results } = await db.prepare(
-      `SELECT order_id, product_name, quantity, unit_price, item_total, cooking_notes FROM food_order_items WHERE order_id IN (${chunk.map(() => '?').join(',')})`
-    ).bind(...chunk).all();
+    const sel = async (cols) => db.prepare(`SELECT ${cols} FROM food_order_items WHERE order_id IN (${chunk.map(() => '?').join(',')})`).bind(...chunk).all();
+    // price_phase only exists once the first pre-order-aware order/menu call has added it: fall back safely until then
+    const { results } = await sel('order_id, product_name, quantity, unit_price, item_total, cooking_notes, price_phase').catch(() => sel('order_id, product_name, quantity, unit_price, item_total, cooking_notes'));
     for (const r of results || []) (map[r.order_id] ||= []).push(r);
   }
   return orders.map((o) => ({ ...o, items: map[o.id] || [] }));

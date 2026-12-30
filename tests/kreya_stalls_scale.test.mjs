@@ -72,3 +72,19 @@ test('KREYA: many stalls get unique stall numbers, tokens stay per stall', async
   // fest overview lists all 12 stalls for the owner
   r = await call('GET', '/api/admin/kreya27/overview', { token: ADMIN }); assert.equal(r.status, 200); assert.equal((r.data.stalls || []).length, 12);
 });
+
+test('stall order: new stalls go last, admin can reorder in one call, students see that order', async () => {
+  const mk = async (name) => (await call('POST', '/api/admin/kreya27/stalls', { token: 'dev_admin', body: { name } })).data.stall.id;
+  const a = await mk('Order A'); const b = await mk('Order B'); const c = await mk('Order C');
+  let r = await call('GET', '/api/food/vendors?scope=kreya27');
+  const names = () => (r.data.vendors || []).map((v) => v.name).filter((n) => n.startsWith('Order '));
+  assert.deepEqual(names(), ['Order A', 'Order B', 'Order C'], 'new stalls appear in creation order');
+  r = await call('POST', '/api/admin/kreya27/stall-order', { token: 'dev_admin', body: { ids: [c, a, b] } });
+  assert.equal(r.status, 200, JSON.stringify(r.json));
+  r = await call('GET', '/api/food/vendors?scope=kreya27');
+  assert.deepEqual(names(), ['Order C', 'Order A', 'Order B'], 'students see the new order');
+  r = await call('POST', '/api/admin/kreya27/stall-order', { token: 'dev_admin', body: { ids: [] } });
+  assert.equal(r.status, 400);
+  r = await call('POST', '/api/admin/kreya27/stall-order', { token: 'test_student_x', body: { ids: [a] } });
+  assert.ok(r.status === 401 || r.status === 403, 'students cannot reorder');
+});

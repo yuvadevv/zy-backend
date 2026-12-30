@@ -66,11 +66,11 @@ test('create a campus stall, add dishes + combo, student orders, admin sees it',
   assert.equal(mine.length, 3, 'expected 3 dishes, got ' + mine.length);
   const cp = mine.find((p) => p.id === combo); assert.ok(cp.isCombo && cp.comboSavings === 10 && cp.comboItems.length === 2, 'combo not linked correctly');
 
-  // 5. student orders the combo online (fee 4.9 added) and pays
+  // 5. student orders the combo online (fee 2 added) and pays
   const S = 'test_student_st1';
   r = await call('POST', '/api/food/orders/create', { token: S, body: { items: [{ productId: combo, quantity: 1 }], paymentMethod: 'ONLINE_UPI', idempotencyKey: 'st_1', pickupSlot: { type: 'quick', minutes: 15 } } });
   assert.equal(r.status < 300, true, 'order failed: ' + JSON.stringify(r.json)); const c = r.data;
-  const tot = c.grandTotal ?? c.checkout?.grandTotal ?? c.checkout?.grand_total ?? c.total; assert.equal(tot, 64.9, 'total should be 60 + 4.9 fee, got ' + JSON.stringify(c).slice(0, 300));
+  const tot = c.grandTotal ?? c.checkout?.grandTotal ?? c.checkout?.grand_total ?? c.total; assert.equal(tot, 62, 'total should be 60 + 2 fee, got ' + JSON.stringify(c).slice(0, 300));
   const v = await call('POST', '/api/food/orders/verify-payment', { token: S, body: { checkoutId: c.checkoutId || c.checkout?.id || c.id, providerOrderId: c.razorpayOrderId || c.razorpay_order_id || c.razorpay?.orderId || c.payment?.providerOrderId || c.paymentData?.providerOrderId, providerPaymentId: 'pay_mock_st1', providerSignature: 'mock' } });
   assert.equal(v.status, 200, 'payment verify failed: ' + JSON.stringify(v.json));
 
@@ -79,5 +79,5 @@ test('create a campus stall, add dishes + combo, student orders, admin sees it',
   const list = r.data.orders || r.data.items || []; assert.ok(list.some((o) => o.vendor_id === V && o.payment_status === 'paid'), 'order missing from admin food orders');
   const idliRow = d.prepare('SELECT stock FROM food_menu_items WHERE id = ?').get(combo); assert.equal(idliRow.stock, 9, 'combo stock not reduced');
   r = await call('GET', '/api/admin/food/money/summary', { token: ADMIN });
-  const st = r.data.stalls.find((s) => s.vendorId === V); assert.equal(st.orders, 1); assert.equal(st.stallEarns, 60); assert.equal(st.platformFees, 4.9); assert.equal(st.balanceDue, 60);
+  const st = r.data.stalls.find((s) => s.vendorId === V); assert.equal(st.orders, 1); assert.equal(st.stallEarns, 60); assert.equal(st.platformFees, 2); assert.equal(st.balanceDue, 60);
 });

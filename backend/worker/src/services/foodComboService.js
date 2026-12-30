@@ -1,6 +1,7 @@
 // Combos: a combo is an ordinary menu item (own price, own daily portions, so cart, coupons, tokens, money and
 // stock all work unchanged) plus a list of the dishes inside it. The list is only used to show "includes" to students and
 // stall staff, and to hide/refuse the combo while one of its dishes is sold out.
+import { ensurePreorderColumn, getPricingWindow, priceNow } from './foodPricingService.js';
 let comboColumnReady = false;
 export async function ensureComboColumn(db) {
   if (comboColumnReady) return;
@@ -49,10 +50,12 @@ export async function attachComboInfo(db, products, rowsById) {
   const need = new Set();
   for (const p of combos) for (const c of parseComboItems(rowsById.get(p.id).combo_items)) need.add(c.id);
   const ids = [...need];
-  const comp = new Map(((await db.prepare(`SELECT id, name, image, price, stock, is_available FROM food_menu_items WHERE id IN (${ids.map(() => '?').join(',')})`).bind(...ids).all()).results || []).map((r) => [r.id, r]));
+  await ensurePreorderColumn(db);
+  const priceWin = await getPricingWindow(db);
+  const comp = new Map(((await db.prepare(`SELECT id, name, image, price, preorder_price, stock, is_available FROM food_menu_items WHERE id IN (${ids.map(() => '?').join(',')})`).bind(...ids).all()).results || []).map((r) => [r.id, r]));
   for (const p of combos) {
     const list = parseComboItems(rowsById.get(p.id).combo_items);
-    const items = list.map((c) => ({ id: c.id, qty: c.qty, name: comp.get(c.id)?.name || 'Removed dish', image: comp.get(c.id)?.image || '', price: comp.get(c.id)?.price ?? 0 }));
+    const items = list.map((c) => ({ id: c.id, qty: c.qty, name: comp.get(c.id)?.name || 'Removed dish', image: comp.get(c.id)?.image || '', price: comp.get(c.id) ? priceNow(comp.get(c.id), priceWin) : 0 }));
     const value = items.reduce((s, i) => s + i.price * i.qty, 0);
     const missing = list.some((c) => { const r = comp.get(c.id); return !r || r.is_available !== 1 || r.stock < c.qty; });
     p.isCombo = true; p.comboItems = items; p.comboValue = value; p.comboSavings = Math.max(0, Math.round(value - p.price));

@@ -55,7 +55,7 @@ test('student and faculty profiles both complete; faculty needs no year / sectio
   assert.equal(f.user_type, 'faculty');
   assert.equal(f.academic_profile_completed, true);
   assert.equal((await verifyStudentAcademicProfile(db, 'prof')).valid, true);
-  const incomplete = await upsertStudent(db, { ...stu('bob'), section: null });
+  const incomplete = await upsertStudent(db, { ...stu('bob'), branch_id: '' });
   assert.equal(incomplete.academic_profile_completed, false);
 });
 
@@ -72,7 +72,7 @@ test('roll number held by a real account names that account instead of a vague e
 
 test('a half-finished leftover row (no profile, no orders) does not block the real owner', async () => {
   const db = makeDB();
-  await upsertStudent(db, { ...stu('ghost'), section: null, roll_number: 'RTAKEN001' });          // never completed
+  await upsertStudent(db, { ...stu('ghost'), branch_id: '', roll_number: 'RTAKEN001' });          // never completed
   const real = await upsertStudent(db, { ...stu('real'), roll_number: 'RTAKEN001' });
   assert.equal(real.roll_number, 'RTAKEN001');
   const ghost = db.raw.prepare("SELECT roll_number FROM students WHERE id = 'ghost'").get();

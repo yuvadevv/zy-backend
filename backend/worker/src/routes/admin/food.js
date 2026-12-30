@@ -6,6 +6,7 @@ import { getFoodVendorScope } from '../../middleware/adminAuth.js';
 import { refundCoinsForOrder, ensureCoinSchema } from '../../services/coinService.js';
 import { ensureMoneySchema } from '../../services/foodMoneyService.js';
 import { ensureFoodCouponSchema } from '../../services/foodCouponService.js';
+import { getPricingWindow } from '../../services/foodPricingService.js';
 
 // Counter-scoped staff: SQL fragment + params restricting a vendor_id column to their counters
 function scopeSql(context, column = 'vendor_id') {
@@ -448,11 +449,9 @@ export async function handleAdminGetFoodOrders(request, env, context) {
     const itemsByOrder = new Map();
     if (pageRows.length > 0) {
       const ph = pageRows.map(() => '?').join(',');
-      const allItems = await env.DB.prepare(`
-        SELECT order_id, product_name, quantity, unit_price, item_total, cooking_notes
-        FROM food_order_items
-        WHERE order_id IN (${ph})
-      `).bind(...pageRows.map((o) => o.id)).all();
+      const selItems = async (cols) => env.DB.prepare(`SELECT ${cols} FROM food_order_items WHERE order_id IN (${ph})`).bind(...pageRows.map((o) => o.id)).all();
+      // price_phase appears with the first pre-order-aware call; fall back safely until then
+      const allItems = await selItems('order_id, product_name, quantity, unit_price, item_total, cooking_notes, price_phase').catch(() => selItems('order_id, product_name, quantity, unit_price, item_total, cooking_notes'));
       for (const it of allItems.results || []) {
         if (!itemsByOrder.has(it.order_id)) itemsByOrder.set(it.order_id, []);
         itemsByOrder.get(it.order_id).push(it);
@@ -995,8 +994,10 @@ export async function handleAdminGetFoodInventory(request, env, context) {
     const lowStockCount = items.filter(i => i.stock <= 10).length;
     const soldOutCount = items.filter(i => i.stock === 0 || i.is_available === 0).length;
 
+    const priceWin = await getPricingWindow(env.DB);
     return successResponse({
       items,
+      eventDayAt: priceWin.eventDayAt,
       metrics: {
         totalItems: items.length,
         lowStockCount,

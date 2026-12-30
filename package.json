@@ -4,7 +4,11 @@
   "type": "module",
   "scripts": {
     "start": "node server.js",
-    "dev": "node --watch server.js"
+    "dev": "node --watch server.js",
+    "dev:worker": "wrangler dev --env staging --local",
+    "deploy:staging": "wrangler deploy --env staging",
+    "deploy:production": "wrangler deploy --env production",
+    "tail:staging": "wrangler tail --env staging"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1131.0",
@@ -13,5 +17,8 @@
     "jose": "^6.2.9",
     "pdf-lib": "^1.17.1",
     "razorpay": "^2.9.8"
+  },
+  "devDependencies": {
+    "wrangler": "^4.177.0"
   }
 }

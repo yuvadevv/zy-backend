@@ -117,10 +117,7 @@ export async function handleGetUsers(request, env, context) {
         u.academic_profile_completed &&
         u.roll_number &&
         u.college_id &&
-        u.branch_id &&
-        u.study_year_id &&
-        u.section &&
-        u.block_id
+        u.branch_id
       )
     }));
 
@@ -210,10 +207,7 @@ export async function handleGetUserById(request, env, context, userId) {
       user.academic_profile_completed &&
       user.roll_number &&
       user.college_id &&
-      user.branch_id &&
-      user.year &&
-      user.section &&
-      user.block_id
+      user.branch_id
     );
 
     return successResponse(user);

@@ -47,7 +47,7 @@ test('faculty registration and sign-in over HTTP', async () => {
   r = await call('PUT', '/api/students/me', { token: F, body: { ...faculty, phone: '12345' } }); assert.equal(r.status, 400, 'bad phone accepted');
   r = await call('PUT', '/api/students/me', { token: F, body: { ...faculty, name: 'A' } }); assert.equal(r.status, 400, 'short name accepted');
   r = await call('PUT', '/api/students/me', { token: F, body: { ...faculty, roll_number: 'ab' } }); assert.equal(r.status, 400, 'short id accepted');
-  r = await call('PUT', '/api/students/me', { token: F, body: { ...faculty, block_id: '' } }); assert.equal(r.status, 400, 'missing block accepted');
+  r = await call('PUT', '/api/students/me', { token: F, body: { ...faculty, branch_id: '' } }); assert.equal(r.status, 400, 'missing branch accepted');
 
   // 3. valid faculty registration: NO year / section needed
   r = await call('PUT', '/api/students/me', { token: F, body: faculty });

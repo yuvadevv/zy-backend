@@ -175,42 +175,50 @@ export async function sendFcmNotification(env, { token, title, body, imageUrl, a
     }
   };
 
-  try {
-    const fcmRes = await fetch(
-      `https://fcm.googleapis.com/v1/projects/${projectId}/messages:send`,
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${accessToken}`
-        },
-        body: JSON.stringify(payload)
+  // Google sometimes answers "try again" (busy / quota / network). Try up to 3 times before counting it as failed.
+  const RETRYABLE = new Set([429, 500, 502, 503, 504]);
+  let last = { success: false, error: 'UNKNOWN', message: 'FCM delivery failed' };
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (attempt > 0) await new Promise((r) => setTimeout(r, 400 * attempt));
+    try {
+      const fcmRes = await fetch(
+        `https://fcm.googleapis.com/v1/projects/${projectId}/messages:send`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Authorization': `Bearer ${accessToken}`
+          },
+          body: JSON.stringify(payload)
+        }
+      );
+
+      if (fcmRes.ok) {
+        const respData = await fcmRes.json();
+        return { success: true, messageId: respData.name };
       }
-    );
 
-    if (fcmRes.ok) {
-      const respData = await fcmRes.json();
-      return { success: true, messageId: respData.name };
+      const errData = await fcmRes.json().catch(() => ({}));
+      const errorCode = errData?.error?.details?.[0]?.errorCode || errData?.error?.status || 'UNKNOWN';
+
+      // Check if token is permanently dead
+      const shouldDeactivate =
+        errorCode === 'UNREGISTERED' ||
+        errorCode === 'INVALID_ARGUMENT' ||
+        errData?.error?.message?.includes('registration token is not valid');
+
+      last = {
+        success: false,
+        error: errorCode,
+        message: errData?.error?.message || 'FCM delivery failed',
+        shouldDeactivate
+      };
+      if (shouldDeactivate || !RETRYABLE.has(fcmRes.status)) return last;
+    } catch (netErr) {
+      last = { success: false, error: 'NETWORK_ERROR', message: netErr.message };
     }
-
-    const errData = await fcmRes.json().catch(() => ({}));
-    const errorCode = errData?.error?.details?.[0]?.errorCode || errData?.error?.status || 'UNKNOWN';
-
-    // Check if token is permanently dead
-    const shouldDeactivate = 
-      errorCode === 'UNREGISTERED' || 
-      errorCode === 'INVALID_ARGUMENT' || 
-      errData?.error?.message?.includes('registration token is not valid');
-
-    return {
-      success: false,
-      error: errorCode,
-      message: errData?.error?.message || 'FCM delivery failed',
-      shouldDeactivate
-    };
-  } catch (netErr) {
-    return { success: false, error: 'NETWORK_ERROR', message: netErr.message };
   }
+  return last;
 }
 
 /**

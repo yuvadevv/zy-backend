@@ -3,7 +3,7 @@ import { ensurePickupSlotSchema, listAdminSlots, validateSlotInput } from '../se
 import { ensureFoodUpiTables } from '../services/foodSchemaService.js';
 import { Router } from '../core/Router.js';
 import {
-  handleAdminKreyaOverview, handleAdminKreyaCreateStall, handleAdminKreyaUpdateStall, handleAdminKreyaSetOrdering,
+  handleAdminKreyaOverview, handleAdminKreyaCreateStall, handleAdminKreyaUpdateStall, handleAdminKreyaSetOrdering, handleAdminKreyaSetStallOrder,
   handleAdminKreyaOrders, handleAdminKreyaExport, handleAdminKreyaLeaderboard, handleAdminKreyaGetConfig, handleAdminKreyaSaveConfig
 } from './kreya27.js';
 import { listFoodUtrPayments, reviewFoodUtrPayment } from '../services/foodUpiService.js';
@@ -511,11 +511,13 @@ adminRouter.get('/food/menu-items', fperm(['inventory','vendors']), async (req, 
     const scope = getFoodVendorScope(ctx.admin);
     await ensureMenuSortColumn(env.DB);
     await ensureComboColumn(env.DB);
+    await ensurePreorderColumn(env.DB);
+    const priceWin = await getPricingWindow(env.DB);
     const sales = await getDishSalesMap(env.DB).catch(() => ({}));
     const { results } = await env.DB.prepare(
-      `SELECT id, vendor_id, name, description, dietary, image, category_id, price, stock, is_available, sort_order, combo_items FROM food_menu_items ${scope ? `WHERE vendor_id IN (${scope.map(() => '?').join(',')})` : ''} ORDER BY name ASC`
+      `SELECT id, vendor_id, name, description, dietary, image, category_id, price, preorder_price, stock, is_available, sort_order, combo_items FROM food_menu_items ${scope ? `WHERE vendor_id IN (${scope.map(() => '?').join(',')})` : ''} ORDER BY name ASC`
     ).bind(...(scope || [])).all();
-    return successResponse({ items: (results || []).map((r) => ({ ...r, sold_30d: sales[r.id] || 0 })) });
+    return successResponse({ items: (results || []).map((r) => ({ ...r, sold_30d: sales[r.id] || 0, price_phase: priceInfo(r, priceWin).pricePhase, live_price: priceInfo(r, priceWin).price })), eventDayAt: priceWin.eventDayAt });
   } catch (err) {
     return errorResponse('SERVER_ERROR', err.message || 'Failed to list food items', 500);
   }
@@ -631,11 +633,13 @@ adminRouter.patch('/food/menu-items/:itemId/vendor', fperm('vendors'), async (re
 });
 const FOOD_DIETARY = ['veg', 'non-veg', 'egg'];
 import { ensureComboColumn, validateComboItems, parseComboItems } from '../services/foodComboService.js';
+import { ensurePreorderColumn, getPricingWindow, priceInfo, parsePreorderPrice } from '../services/foodPricingService.js';
 const FOOD_CATEGORIES = ['biryani', 'fried-rice', 'noodles', 'starters', 'pizza', 'sides', 'snacks', 'beverages', 'desserts', 'chaat', 'rolls', 'burgers', 'south-indian', 'chinese', 'ice-cream', 'meals', 'fast-food', 'sweets'];
 adminRouter.patch('/food/menu-items/:itemId', fperm(['inventory','vendors']), async (req, env, ctx) => {
   try {
     const itemId = req.params.itemId;
-    const { name, description, price, category_id, vendorId, stock, is_available, dietary, image, comboItems } = await req.json();
+    const { name, description, price, preorderPrice, category_id, vendorId, stock, is_available, dietary, image, comboItems } = await req.json();
+    await ensurePreorderColumn(env.DB);
     const before = await env.DB.prepare('SELECT vendor_id, stock FROM food_menu_items WHERE id = ?').bind(itemId).first();
     const scope = getFoodVendorScope(ctx.admin);
     if (scope) {
@@ -659,6 +663,14 @@ adminRouter.patch('/food/menu-items/:itemId', fperm(['inventory','vendors']), as
       const numPrice = Number(price);
       if (isNaN(numPrice) || numPrice < 1 || numPrice > 5000) return errorResponse('BAD_REQUEST', 'Price must be between 1 and 5000', 400);
       updates.push('price = ?'); params.push(numPrice);
+    }
+    if (preorderPrice !== undefined || price !== undefined) {
+      // The pre-order price can never be above the event-day price: re-check against the price that will be saved
+      const cur = await env.DB.prepare('SELECT price, preorder_price FROM food_menu_items WHERE id = ?').bind(itemId).first();
+      const eventPrice = price !== undefined ? Number(price) : cur?.price;
+      const pre = preorderPrice !== undefined ? parsePreorderPrice(preorderPrice, eventPrice) : (cur?.preorder_price != null && Number(cur.preorder_price) > Number(eventPrice) ? { error: 'Event day price cannot be lower than the pre-order price. Lower or clear the pre-order price first.' } : { skip: true });
+      if (pre.error) return errorResponse('BAD_REQUEST', pre.error, 400);
+      if (!pre.skip) { updates.push('preorder_price = ?'); params.push(pre.value); }
     }
     if (category_id !== undefined) {
       if (category_id && !FOOD_CATEGORIES.includes(category_id)) return errorResponse('BAD_REQUEST', 'Pick a valid category', 400);
@@ -754,7 +766,8 @@ adminRouter.post('/food/upload-image', fperm(['inventory','vendors']), async (re
 });
 adminRouter.post('/food/menu-items', fperm(['inventory','vendors']), async (req, env, ctx) => {
   try {
-    const { vendorId, name: rawName, description, price, category_id, stock, is_available, image, dietary, comboItems } = await req.json();
+    const { vendorId, name: rawName, description, price, preorderPrice, category_id, stock, is_available, image, dietary, comboItems } = await req.json();
+    await ensurePreorderColumn(env.DB);
     const name = String(rawName || '').trim();
     if (!vendorId || !name) return errorResponse('BAD_REQUEST', 'vendorId and name are required', 400);
     if (name.length < 2 || name.length > 60) return errorResponse('BAD_REQUEST', 'Dish name must be 2 to 60 characters', 400);
@@ -767,6 +780,8 @@ adminRouter.post('/food/menu-items', fperm(['inventory','vendors']), async (req,
     if (!vendorRow) return errorResponse('NOT_FOUND', 'Vendor not found', 404);
     const numPrice = Number(price || 0);
     if (isNaN(numPrice) || numPrice < 1 || numPrice > 5000) return errorResponse('BAD_REQUEST', 'Price must be between 1 and 5000', 400);
+    const pre = parsePreorderPrice(preorderPrice, numPrice);
+    if (pre.error) return errorResponse('BAD_REQUEST', pre.error, 400);
     const numStock = Number(stock || 0);
     if (!Number.isInteger(numStock) || numStock < 0 || numStock > 999) return errorResponse('BAD_REQUEST', 'Stock must be a whole number from 0 to 999', 400);
     const dup = await env.DB.prepare('SELECT id FROM food_menu_items WHERE vendor_id = ? AND LOWER(name) = LOWER(?)').bind(vendorId, name).first();
@@ -780,9 +795,9 @@ adminRouter.post('/food/menu-items', fperm(['inventory','vendors']), async (req,
       if (combo.error) return errorResponse('BAD_REQUEST', combo.error, 400);
     }
     await env.DB.prepare(`
-      INSERT INTO food_menu_items (id, vendor_id, name, description, price, category_id, dietary, stock, is_available, image, combo_items, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).bind(id, vendorId, name, description || '', numPrice, category_id || 'sides', combo ? combo.dietary : diet, numStock, is_available === false ? 0 : 1, image || null, combo ? JSON.stringify(combo.items) : null, now, now).run();
+      INSERT INTO food_menu_items (id, vendor_id, name, description, price, preorder_price, category_id, dietary, stock, is_available, image, combo_items, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).bind(id, vendorId, name, description || '', numPrice, pre.skip ? null : pre.value, category_id || 'sides', combo ? combo.dietary : diet, numStock, is_available === false ? 0 : 1, image || null, combo ? JSON.stringify(combo.items) : null, now, now).run();
     const item = await env.DB.prepare('SELECT * FROM food_menu_items WHERE id = ?').bind(id).first();
     invalidateFoodProductsCache();
     await logAdminFoodAudit(env.DB, ctx.admin, 'food_menu_item_created', 'menu_item', id, { name, vendorId, price: numPrice });
@@ -937,6 +952,7 @@ adminRouter.get('/kreya27/overview', perm('kreya'), handleAdminKreyaOverview);
 adminRouter.post('/kreya27/stalls', perm('kreya'), handleAdminKreyaCreateStall);
 adminRouter.patch('/kreya27/stalls/:id', perm('kreya'), (req, env, ctx) => handleAdminKreyaUpdateStall(req, env, ctx, req.params.id));
 adminRouter.post('/kreya27/ordering', perm('kreya'), handleAdminKreyaSetOrdering);
+adminRouter.post('/kreya27/stall-order', perm('kreya'), handleAdminKreyaSetStallOrder);
 adminRouter.get('/kreya27/orders', perm('kreya'), handleAdminKreyaOrders);
 adminRouter.get('/kreya27/export', perm('kreya'), handleAdminKreyaExport);
 adminRouter.get('/kreya27/leaderboard', perm('kreya'), handleAdminKreyaLeaderboard);

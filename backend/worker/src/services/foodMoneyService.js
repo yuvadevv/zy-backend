@@ -2,7 +2,7 @@ import { ensureFoodCouponSchema } from './foodCouponService.js';
 // Food money: what students paid, what each stall earns, what BLINTZY keeps, and what has been paid out to stalls.
 // All money is collected by BLINTZY (online) and handed to stalls personally; every payout is written to an append-only log.
 
-export const DEFAULT_PLATFORM_FEE = 4.9; // rupees BLINTZY charges per food / KREYA order (admin can change it)
+export const DEFAULT_PLATFORM_FEE = 2;   // rupees BLINTZY charges per food / KREYA order (admin can change it)
 
 async function runSafe(db, sql) { try { await db.prepare(sql).run(); } catch { /* already there */ } }
 

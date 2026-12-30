@@ -57,6 +57,7 @@ export async function getItemRatingMap(db) {
 let menuSortColumnReady = false;
 /** food_menu_items.sort_order = the owner's chosen display position (1 = first). NULL = not pinned. */
 import { isKreyaLocked } from '../services/kreya27Service.js';
+import { ensurePreorderColumn, getPricingWindow, priceInfo, priceNow, parsePreorderPrice } from '../services/foodPricingService.js';
 import { ensureComboColumn, attachComboInfo, findUnservableCombo, parseComboItems } from '../services/foodComboService.js';
 export async function ensureMenuSortColumn(db) {
   if (menuSortColumnReady) return;
@@ -96,6 +97,7 @@ export async function ensureFoodTables(db) {
       const probe = await db.prepare("SELECT COUNT(*) as count FROM food_menu_items").first();
       if (probe !== undefined && probe !== null) {
         await ensureVendorPlatformTables(db);
+        await ensurePreorderColumn(db);
         foodTablesInitialized = true;
         await seedInitialMenuItems(db);
         return;
@@ -647,6 +649,8 @@ export async function handleGetFoodProducts(request, env, context) {
 
     await ensureMenuSortColumn(env.DB);
     await ensureComboColumn(env.DB);
+    await ensurePreorderColumn(env.DB);
+    const priceWin = await getPricingWindow(env.DB);
     const rows = await env.DB.prepare(sql).bind(...params).all();
     const itemRatings = await getItemRatingMap(env.DB);
     const salesMap = await getDishSalesMap(env.DB).catch(() => ({}));
@@ -668,7 +672,7 @@ export async function handleGetFoodProducts(request, env, context) {
         id: r.id,
         name: r.name,
         description: (r.description && r.description.trim()) ? r.description.trim() : fallbackDesc,
-        price: r.price,
+        ...priceInfo(r, priceWin),
         categoryId: r.category_id,
         dietary: r.dietary,
         image: (r.image && r.image.trim()) ? r.image.trim() : fallbackImg,
@@ -706,6 +710,8 @@ export async function handleGetFoodProducts(request, env, context) {
 export async function handleGetFoodProductById(request, env, context, id) {
   try {
     await ensureFoodTables(env.DB);
+    await ensurePreorderColumn(env.DB);
+    const priceWin = await getPricingWindow(env.DB);
     const row = await env.DB.prepare(`
       SELECT m.*, v.name as vendor_name, v.counter_location, v.status as vendor_status, v.opening_hours
       FROM food_menu_items m
@@ -725,7 +731,7 @@ export async function handleGetFoodProductById(request, env, context, id) {
       id: row.id,
       name: row.name,
       description: (row.description && row.description.trim()) ? row.description.trim() : fallbackDesc,
-      price: row.price,
+      ...priceInfo(row, priceWin),
       categoryId: row.category_id,
       dietary: row.dietary,
       image: (row.image && row.image.trim()) ? row.image.trim() : fallbackImg,
@@ -928,9 +934,13 @@ export async function handleCreateFoodOrder(request, env, context) {
     } catch (e) { console.warn('Order burst check skipped:', e?.message); }
 
     // Strict Server-side Academic Profile Verification
-    const academicVerification = await verifyStudentAcademicProfile(env.DB, studentId);
-    if (!academicVerification.valid) {
-      return errorResponse('PROFILE_COMPLETION_REQUIRED', academicVerification.message, 403);
+    // Guests (QR visitors from other colleges) have no academic profile; they are limited to fest stalls below.
+    const isGuest = !!context.user.isGuest;
+    if (!isGuest) {
+      const academicVerification = await verifyStudentAcademicProfile(env.DB, studentId);
+      if (!academicVerification.valid) {
+        return errorResponse('PROFILE_COMPLETION_REQUIRED', academicVerification.message, 403);
+      }
     }
 
     // Fest (KREYA'27) stalls run on their own switch (per-stall accepting + master switch), so the campus-food launch lock
@@ -951,6 +961,9 @@ export async function handleCreateFoodOrder(request, env, context) {
         hasCampusItem = !r || Number(r.total) > Number(r.fest || 0);
       }
     } catch { festOnlyCart = false; }
+    if (isGuest && !(festOnlyCart && !hasCampusItem)) {
+      return errorResponse('GUEST_FEST_ONLY', 'Guest ordering works for KREYA fest stalls only. Please install the app to order campus food.', 403);
+    }
     // The owner can lock the whole fest (or schedule its opening): fest dishes cannot be ordered while it is closed
     if (hasFestItem && await isKreyaLocked(env.DB, env).catch(() => false)) {
       return errorResponse('KREYA_LOCKED', "KREYA'27 ordering is not open yet. Please check back when the fest opens.", 403);
@@ -1013,9 +1026,10 @@ export async function handleCreateFoodOrder(request, env, context) {
     }
 
     // 1. Authoritative Student Details strictly read-only from database
-    const dbStudent = await getStudentByUserId(env.DB, studentId);
-    const verifiedStudentName = dbStudent?.name || context.user.name || 'Student';
-    const verifiedStudentPhone = dbStudent?.phone || '';
+    const dbStudent = isGuest ? null : await getStudentByUserId(env.DB, studentId);
+    // Stall staff see "Name (College)" for guests so they know who is collecting
+    const verifiedStudentName = isGuest ? `${context.user.name} (${String(context.user.college || '').slice(0, 40)})` : (dbStudent?.name || context.user.name || 'Student');
+    const verifiedStudentPhone = isGuest ? context.user.phone : (dbStudent?.phone || '');
 
     // 2. Idempotency Check (Parent Checkouts & Child Orders)
     if (idempotencyKey && typeof idempotencyKey === 'string' && idempotencyKey.trim().length > 0) {
@@ -1078,7 +1092,7 @@ export async function handleCreateFoodOrder(request, env, context) {
     await ensureCoinSchema(env.DB);
     let coinsToUse = 0;
     let coinDiscountTotal = 0;
-    if (body.useCoins) {
+    if (body.useCoins && !isGuest) {
       const coinSettings = await getCoinSettings(env.DB);
       const balance = await getCoinBalance(env.DB, studentId);
       const red = computeCoinRedemption(coinSettings, balance, afterCoupon, body.coinsToUse === undefined ? Infinity : body.coinsToUse);
@@ -1265,11 +1279,11 @@ export async function handleCreateFoodOrder(request, env, context) {
         statements.push(env.DB.prepare(`
           INSERT INTO food_order_items (
             id, order_id, product_id, product_name, category_id, dietary,
-            unit_price, quantity, item_total, cooking_notes, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            unit_price, quantity, item_total, cooking_notes, created_at, price_phase
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `).bind(
           itemId, internalOrderId, item.productId, item.name, item.categoryId, item.dietary,
-          item.unitPrice, item.quantity, item.itemTotal, item.cookingNotes, now
+          item.unitPrice, item.quantity, item.itemTotal, item.cookingNotes, now, item.pricePhase || 'event'
         ));
 
         // Inventory Log
@@ -2287,14 +2301,17 @@ export async function handleVendorCreateMenuItem(request, env, context) {
     const newId = `food_${categoryId.slice(0, 2)}_${Date.now().toString().slice(-5)}`;
     const finalStock = Number(stock) || 50;
     const finalMealType = mealType || 'all_day';
+    await ensurePreorderColumn(env.DB);
+    const preParsed = parsePreorderPrice(body.preorderPrice, numPrice);
+    if (preParsed.error) return errorResponse('BAD_REQUEST', preParsed.error, 400);
 
     await env.DB.prepare(`
       INSERT INTO food_menu_items (
-        id, vendor_id, name, description, price, category_id, dietary,
+        id, vendor_id, name, description, price, preorder_price, category_id, dietary,
         image, is_available, stock, meal_type, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
     `).bind(
-      newId, vendorId, name.trim(), description?.trim() || '', numPrice,
+      newId, vendorId, name.trim(), description?.trim() || '', numPrice, preParsed.skip ? null : preParsed.value,
       categoryId, dietary, image || '/images/banners/banner_campus_food.webp',
       finalStock, finalMealType, now, now
     ).run();
@@ -2351,6 +2368,9 @@ export async function handleVendorUpdateMenuItem(request, env, context, id) {
     const numPrice = price !== undefined ? Number(price) : existing.price;
     const numStock = stock !== undefined ? Number(stock) : existing.stock;
     const now = Date.now();
+    await ensurePreorderColumn(env.DB);
+    const preUpd = body.preorderPrice !== undefined ? parsePreorderPrice(body.preorderPrice, numPrice) : ((await env.DB.prepare('SELECT preorder_price FROM food_menu_items WHERE id = ?').bind(id).first())?.preorder_price > numPrice ? { error: 'Event day price cannot be lower than the pre-order price. Lower or clear the pre-order price first.' } : { skip: true });
+    if (preUpd.error) return errorResponse('BAD_REQUEST', preUpd.error, 400);
 
     await env.DB.prepare(`
       UPDATE food_menu_items 
@@ -2371,6 +2391,7 @@ export async function handleVendorUpdateMenuItem(request, env, context, id) {
       id,
       vendorId
     ).run();
+    if (!preUpd.skip) await env.DB.prepare('UPDATE food_menu_items SET preorder_price = ? WHERE id = ? AND vendor_id = ?').bind(preUpd.value, id, vendorId).run();
 
     await logVendorAudit(env.DB, vendorId, 'update_menu_item', {
       itemId: id,
@@ -2712,9 +2733,12 @@ export async function ensureVendorPlatformTables(db) {
     await db.prepare(`CREATE INDEX IF NOT EXISTS idx_food_ing_vendor ON food_ingredients(vendor_id)`).run();
 
     // Demo staff are for dev & staging only — never seed fake data into production
-    const isProductionRuntime = typeof process !== 'undefined' && process.env &&
+    // On Cloudflare Workers process.env is empty (settings arrive on the env binding), so the old check wrongly looked like "not production".
+    // Workers is never a place for demo data: treat it as production.
+    const onWorkers = typeof navigator !== 'undefined' && navigator.userAgent === 'Cloudflare-Workers';
+    const isProductionRuntime = onWorkers || (typeof process !== 'undefined' && process.env &&
       (process.env.ENVIRONMENT === 'production' ||
-        (process.env.VERCEL === '1' && process.env.ENVIRONMENT !== 'development' && process.env.BLINTZY_ENV !== 'staging'));
+        (process.env.VERCEL === '1' && process.env.ENVIRONMENT !== 'development' && process.env.BLINTZY_ENV !== 'staging')));
     const staffCount = await db.prepare("SELECT COUNT(*) as count FROM food_vendor_staff").first();
     const now = Date.now();
     if (!isProductionRuntime && (!staffCount || staffCount.count === 0)) {
