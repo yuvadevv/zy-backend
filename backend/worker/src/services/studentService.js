@@ -5,9 +5,8 @@ export const FACULTY = 'faculty';
 /** Students need year + section; faculty only need name, department, block and an employee / roll id. */
 export function isProfileComplete(r) {
   if (!r || !r.academic_profile_completed) return false;
-  const base = r.roll_number && r.college_id && r.branch_id && r.block_id;
-  if (r.user_type === FACULTY) return Boolean(base);
-  return Boolean(base && r.year && r.section);
+  // Quick sign-up: name, roll number and branch are enough. Year, section and block are optional (a print order carries its own delivery block).
+  return Boolean(r.roll_number && r.college_id && r.branch_id);
 }
 
 export async function getStudentByUserId(db, userId) {
@@ -78,18 +77,13 @@ export async function verifyStudentAcademicProfile(db, studentId) {
   const missingFields = [];
   if (!student.college_id) missingFields.push('college');
   if (!student.branch_id) missingFields.push('branch');
-  if (student.user_type !== FACULTY) {
-    if (!student.year) missingFields.push('academic_year');
-    if (!student.section) missingFields.push('section');
-  }
-  if (!student.block_id) missingFields.push('block');
   if (!student.roll_number || !student.roll_number.trim()) missingFields.push('roll_number');
 
   if (missingFields.length > 0 || !student.academic_profile_completed) {
     return {
       valid: false,
       error: 'PROFILE_COMPLETION_REQUIRED',
-      message: 'Please provide your academic details before placing your first order. This helps us deliver your orders to the correct block.',
+      message: 'Please provide your academic details before placing your first order.',
       missingFields,
       student
     };
@@ -169,9 +163,7 @@ export async function upsertStudent(db, studentData, opts = {}) {
   const isComplete = Boolean(
     cleanRollNumber &&
     college_id &&
-    branch_id &&
-    finalBlockId &&
-    (userType === FACULTY || (study_year_id && finalSectionId))
+    branch_id
   ) ? 1 : 0;
 
   const stmt = db.prepare(`

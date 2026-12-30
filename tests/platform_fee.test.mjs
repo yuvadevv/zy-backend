@@ -10,10 +10,10 @@ function db() {
   return { prepare: (q) => wrap(sql.prepare(q)) };
 }
 
-test('platform fee defaults to ₹4.9 and the admin can change it', async () => {
+test('platform fee defaults to ₹2 and the admin can change it', async () => {
   const d = db();
-  assert.equal(DEFAULT_PLATFORM_FEE, 4.9);
-  assert.equal(await getPlatformFee(d), 4.9);
+  assert.equal(DEFAULT_PLATFORM_FEE, 2);
+  assert.equal(await getPlatformFee(d), 2);
   await setPlatformFee(d, 6, 'owner');
   assert.equal(await getPlatformFee(d), 6);
   await setPlatformFee(d, 0, 'owner');

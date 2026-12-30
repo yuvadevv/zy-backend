@@ -108,7 +108,8 @@ export async function handlePutMe(request, env, context) {
       avatar_url: studentAvatar,
       college_id: body.college_id !== undefined ? body.college_id : (existing?.college_id || 'COL-001'),
       branch_id: body.branch_id !== undefined ? body.branch_id : existing?.branch_id,
-      study_year_id: isFaculty ? 'faculty' : (body.study_year_id !== undefined ? body.study_year_id : existing?.year),
+      // Year / section / block are optional now (quick sign-up). 'pending' keeps the NOT NULL column happy until the student sets it in Profile.
+      study_year_id: isFaculty ? 'faculty' : (body.study_year_id || existing?.year || 'pending'),
       semester_id: isFaculty ? 'faculty' : (body.semester_id !== undefined ? body.semester_id : (existing?.semester || 's_1')),
       section: isFaculty ? null : parseOptional(body.section, existing?.section),
       block_id: parseOptional(body.block_id, existing?.block_id),
@@ -139,10 +140,7 @@ export async function handlePutMe(request, env, context) {
       { key: 'roll_number', label: isFaculty ? 'Employee / ID number' : 'Roll Number' },
       { key: 'phone', label: 'Mobile Number' },
       { key: 'college_id', label: 'College' },
-      { key: 'branch_id', label: 'Branch / Department' },
-      { key: 'study_year_id', label: 'Academic Year' },
-      { key: 'section', label: 'Section' },
-      { key: 'block_id', label: 'Block' }
+      { key: 'branch_id', label: 'Branch / Department' }
     ];
 
     for (const field of requiredFields) {

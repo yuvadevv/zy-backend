@@ -57,6 +57,7 @@ import { verifyVendorAuth } from '../middleware/vendorAuth.js';
 import { verifyAdminAuth } from '../middleware/adminAuth.js';
 import { ensureFoodUpiTables } from '../services/foodSchemaService.js';
 import { errorResponse } from '../utils/response.js';
+import { verifyGuestToken } from '../services/guestService.js';
 
 export const foodRouter = new Router();
 
@@ -75,6 +76,14 @@ async function requireStudentAuth(request, env, context) {
       context.userId = sId;
       return;
     }
+  }
+  // KREYA guest pass (visitor from another college, no app account). Only fest food orders accept it.
+  if (authHeader?.startsWith('Bearer guest.')) {
+    const g = await verifyGuestToken(env, env.DB, authHeader.slice(7));
+    if (!g) return errorResponse('UNAUTHORIZED', 'Your guest pass has expired. Please enter your details again.', 401);
+    context.user = { id: g.id, name: g.name, phone: g.phone, college: g.college, isGuest: true };
+    context.userId = g.id;
+    return;
   }
   const authRes = await verifyAuth(request, env);
   if (authRes.error) return authRes.error;

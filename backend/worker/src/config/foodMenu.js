@@ -1,4 +1,5 @@
 import { isOpenNow } from './foodHours.js';
+import { ensurePreorderColumn, getPricingWindow, priceNow, pricePhase } from '../services/foodPricingService.js';
 /**
  * BLINTZY Official Food Configuration: CHOPSTICKS
  * Authoritative catalogue definitions matching college counters.
@@ -394,6 +395,7 @@ export async function validateAndPriceFoodOrder(dbOrItems, rawItemsOrVendorId, r
   let validatedItems = [];
   let subtotal = 0;
 
+  let pricingWin = null;
   for (const item of rawItems) {
     const productId = item.productId || item.id;
     const quantity = parseInt(item.quantity, 10);
@@ -410,6 +412,7 @@ export async function validateAndPriceFoodOrder(dbOrItems, rawItemsOrVendorId, r
 
     if (db) {
       try {
+        if (!pricingWin) { await ensurePreorderColumn(db); pricingWin = await getPricingWindow(db); }
         const row = await db.prepare(`
           SELECT m.*, v.id as vendor_row_id, v.name as vendor_name, v.counter_location, v.status as vendor_status,
                  v.is_accepting_orders as vendor_accepting, v.opening_hours as vendor_hours
@@ -438,7 +441,8 @@ export async function validateAndPriceFoodOrder(dbOrItems, rawItemsOrVendorId, r
             name: row.name,
             categoryId: row.category_id,
             dietary: row.dietary,
-            price: row.price,
+            price: priceNow(row, pricingWin),
+            pricePhase: pricePhase(row, pricingWin),
             stock: row.stock,
             isAvailable: row.is_available === 1,
             vendorId: row.vendor_id,
@@ -489,6 +493,7 @@ export async function validateAndPriceFoodOrder(dbOrItems, rawItemsOrVendorId, r
       dietary: catalogueProduct.dietary,
       vendorId: catalogueProduct.vendorId,
       unitPrice: catalogueProduct.price,
+      pricePhase: catalogueProduct.pricePhase || 'event',
       quantity,
       itemTotal,
       cookingNotes: item.cookingNotes || item.specialInstructions ? String(item.cookingNotes || item.specialInstructions).slice(0, 150).trim() : null,
@@ -532,6 +537,7 @@ export async function validateAndPriceFoodMultiOrder(dbOrItems, rawItemsOrNothin
   const vendorGroupsMap = new Map();
   let checkoutSubtotal = 0;
 
+  let pricingWin = null;
   for (const item of rawItems) {
     const productId = item.productId || item.id;
     const quantity = parseInt(item.quantity, 10);
@@ -548,6 +554,7 @@ export async function validateAndPriceFoodMultiOrder(dbOrItems, rawItemsOrNothin
 
     if (db) {
       try {
+        if (!pricingWin) { await ensurePreorderColumn(db); pricingWin = await getPricingWindow(db); }
         const row = await db.prepare(`
           SELECT m.*, v.id as vendor_row_id, v.name as vendor_name, v.counter_location, v.status as vendor_status,
                  v.is_accepting_orders as vendor_accepting, v.opening_hours as vendor_hours
@@ -576,7 +583,8 @@ export async function validateAndPriceFoodMultiOrder(dbOrItems, rawItemsOrNothin
             name: row.name,
             categoryId: row.category_id,
             dietary: row.dietary,
-            price: row.price,
+            price: priceNow(row, pricingWin),
+            pricePhase: pricePhase(row, pricingWin),
             stock: row.stock,
             isAvailable: row.is_available === 1,
             vendorId: row.vendor_id,
@@ -619,6 +627,7 @@ export async function validateAndPriceFoodMultiOrder(dbOrItems, rawItemsOrNothin
       vendorName: catalogueProduct.vendorName,
       counterLocation: catalogueProduct.counterLocation,
       unitPrice: catalogueProduct.price,
+      pricePhase: catalogueProduct.pricePhase || 'event',
       quantity,
       itemTotal,
       cookingNotes: item.cookingNotes || item.specialInstructions ? String(item.cookingNotes || item.specialInstructions).slice(0, 150).trim() : null,

@@ -153,6 +153,11 @@ export async function handleAdminKreyaCreateStall(request, env, context) {
     }
     if (clean.stall_code && await stallCodeTaken(env.DB, clean.stall_code)) return errorResponse('CONFLICT', `Stall number ${clean.stall_code} is already used by another stall`, 409);
     if (!clean.stall_code) clean.stall_code = await nextStallCode(env.DB);
+    // A new stall goes to the END of the list unless the admin typed a position
+    if (clean.stall_sort === undefined) {
+      const mx = await env.DB.prepare('SELECT COALESCE(MAX(stall_sort), 0) AS m FROM food_vendors WHERE event_scope = ?').bind(KREYA_SCOPE).first();
+      clean.stall_sort = (Number(mx?.m) || 0) + 1;
+    }
     const id = `fv_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
     const email = String(body.email || '').trim().toLowerCase() || `${id}@kreya27.local`;
     const now = Date.now();
@@ -197,6 +202,24 @@ export async function handleAdminKreyaUpdateStall(request, env, context, id) {
   } catch (err) {
     console.error('KREYA update stall error:', err);
     return errorResponse('SERVER_ERROR', 'Failed to update the stall', 500);
+  }
+}
+
+/** Sets the order stalls are shown in (first id = first on the student page). One call, one batch. */
+export async function handleAdminKreyaSetStallOrder(request, env, context) {
+  try {
+    const { ids } = await request.json().catch(() => ({}));
+    if (!Array.isArray(ids) || ids.length === 0 || ids.length > 200 || ids.some((x) => typeof x !== 'string')) return errorResponse('BAD_REQUEST', 'ids must be a list of stall ids', 400);
+    const valid = new Set(((await env.DB.prepare('SELECT id FROM food_vendors WHERE event_scope = ?').bind(KREYA_SCOPE).all()).results || []).map((r) => r.id));
+    const list = [...new Set(ids)].filter((id) => valid.has(id));
+    const now = Date.now();
+    await env.DB.batch(list.map((id, i) => env.DB.prepare('UPDATE food_vendors SET stall_sort = ?, updated_at = ? WHERE id = ?').bind(i + 1, now, id)));
+    invalidateFoodProductsCache(); invalidateKreyaCache();
+    await logAdminFoodAudit(env.DB, context.admin, 'kreya_stall_order_changed', 'event', KREYA_SCOPE, { stalls: list.length });
+    return successResponse({ order: list });
+  } catch (err) {
+    console.error('KREYA stall order error:', err);
+    return errorResponse('SERVER_ERROR', 'Failed to save the stall order', 500);
   }
 }
 
@@ -288,6 +311,7 @@ export async function handleAdminKreyaSaveConfig(request, env, context) {
     const body = await request.json().catch(() => null);
     if (!body || typeof body !== 'object') return errorResponse('BAD_REQUEST', 'Invalid config', 400);
     const config = await saveKreyaConfig(env.DB, body.config || body, context.admin.id);
+    invalidateFoodProductsCache();
     await logAdminFoodAudit(env.DB, context.admin, 'kreya_config_saved', 'event', KREYA_SCOPE, { banners: config.banners.length });
     return successResponse({ config });
   } catch (err) {

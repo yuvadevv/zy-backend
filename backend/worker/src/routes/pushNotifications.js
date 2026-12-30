@@ -167,6 +167,27 @@ export async function handlePushSubscribe(request, env, context) {
 }
 
 /**
+ * 1b. Is this device's push address still switched on?
+ * GET /api/notifications/push/status?token=...
+ * The server switches an address off when Google rejects it (the phone cleared its data, reinstalled the app, etc.).
+ * The app asks this now and then, and gets a brand new address when the answer is "not active".
+ */
+export async function handlePushStatus(request, env, context) {
+  try {
+    await ensurePushTables(env.DB);
+    const studentId = context.userId || context.user?.id;
+    if (!studentId) return errorResponse('UNAUTHORIZED', 'Student authentication required', 401);
+    const token = (new URL(request.url).searchParams.get('token') || '').trim();
+    if (token.length < 10) return errorResponse('BAD_REQUEST', 'token is required', 400);
+    const row = await env.DB.prepare('SELECT is_active FROM push_subscriptions WHERE student_id = ? AND fcm_token = ?').bind(studentId, token).first();
+    return successResponse({ known: !!row, active: !!row && Number(row.is_active) === 1 });
+  } catch (err) {
+    console.error('Push Status Error:', err);
+    return errorResponse('SERVER_ERROR', 'Failed to read push status', 500);
+  }
+}
+
+/**
  * 2. Unsubscribe Student FCM Token
  * POST /api/notifications/push/unsubscribe
  */

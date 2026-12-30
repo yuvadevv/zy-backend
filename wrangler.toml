@@ -1,14 +1,37 @@
-name = "blintzy-backend-staging-worker"
+# BLINTZY backend on Cloudflare Workers.
+# The backend code (backend/worker/src/index.js) is already in Worker format. The Vercel deployment (server.js + vercel.json)
+# keeps working unchanged; this file only adds the Cloudflare deployment next to it.
+#
+#   staging    -> Worker "blintzy-backend-staging-worker" + D1 "blintzy-staging"  (test Razorpay keys, separate Supabase)
+#   production -> Worker "blintzy-backend"                + D1 "blintzy-dev" (the live database)   NOT DEPLOYED until approved
+#
+# Secrets (never put values in this file): set with  npx wrangler secret bulk <file> --env <name>  or  wrangler secret put.
+# Names are listed in MIGRATION_RUNBOOK.md.
+
+name = "blintzy-backend"
 main = "backend/worker/src/index.js"
 compatibility_date = "2024-11-01"
 compatibility_flags = ["nodejs_compat"]
 
+# Keep the Worker close to the database (D1 primary is in Singapore). Measure before relying on it.
+[placement]
+mode = "smart"
+
+# ------------------------------------------------------------------ staging
 [env.staging]
 name = "blintzy-backend-staging-worker"
 workers_dev = true
 
 [env.staging.vars]
 BLINTZY_ENV = "staging"
+# Not "development": no dev login shortcuts and no mock payments on a public URL.
+ENVIRONMENT = "staging"
+
+[env.staging.placement]
+mode = "smart"
+
+[env.staging.triggers]
+crons = ["*/5 * * * *"]
 
 [[env.staging.d1_databases]]
 binding = "DB"
@@ -26,3 +49,36 @@ bucket_name = "blintzy-uploads-staging"
 [[env.staging.r2_buckets]]
 binding = "PUBLIC_MEDIA"
 bucket_name = "blintzy-public-media-staging"
+
+# --------------------------------------------------------------- production
+# Same live database and buckets the Vercel backend uses today, so both backends see the same data (that is what makes rollback safe).
+[env.production]
+name = "blintzy-backend"
+workers_dev = false
+
+[env.production.vars]
+ENVIRONMENT = "production"
+
+[env.production.placement]
+mode = "smart"
+
+# Same schedule as the Vercel cron (03:00 UTC daily). Do not enable both at once: remove the Vercel cron after the switch.
+[env.production.triggers]
+crons = ["0 3 * * *"]
+
+[[env.production.d1_databases]]
+binding = "DB"
+database_name = "blintzy-dev"
+database_id = "11c933ae-0ae8-4140-84b8-8cb13586e279"
+
+[[env.production.r2_buckets]]
+binding = "DOCUMENTS"
+bucket_name = "blintzy-documents-dev"
+
+[[env.production.r2_buckets]]
+binding = "CUSTOM_UPLOADS"
+bucket_name = "blintzy-documents-dev"
+
+[[env.production.r2_buckets]]
+binding = "PUBLIC_MEDIA"
+bucket_name = "blintzy-public-media-preview"
