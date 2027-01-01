@@ -1,4 +1,4 @@
-import { invalidateFoodProductsCache, ensureMenuSortColumn, getDishSalesMap } from './food.js';
+import { invalidateFoodProductsCache, ensureMenuSortColumn, getDishSalesMap, handleCreateFoodOrder } from './food.js';
 import { ensurePickupSlotSchema, listAdminSlots, validateSlotInput } from '../services/foodPickupSlots.js';
 import { ensureFoodUpiTables } from '../services/foodSchemaService.js';
 import { Router } from '../core/Router.js';
@@ -423,6 +423,26 @@ adminRouter.patch('/food/my-shop', fperm('inventory'), async (req, env, ctx) => 
 adminRouter.get('/food/orders-export', fperm('orders'), (req, env, ctx) => handleAdminExportFoodOrders(req, env, ctx));
 adminRouter.get('/food/issues', fperm('support'), (req, env, ctx) => handleAdminListFoodIssues(req, env, ctx));
 adminRouter.patch('/food/issues/:id', fperm('support'), (req, env, ctx) => handleAdminUpdateFoodIssue(req, env, ctx, req.params.id));
+// A visitor reserved an order and said they will pay cash. Stall staff take the cash, then accept: only now the order becomes
+// a real order (paid, cooking list) and the visitor's token and code appear.
+adminRouter.post('/food/orders/:id/accept-cash', fperm(['orders']), async (request, env, context) => {
+  try {
+    const id = request.params.id;
+    const order = await env.DB.prepare('SELECT * FROM food_orders WHERE id = ?').bind(id).first();
+    const scope = getFoodVendorScope(context.admin);
+    if (!order || (scope && !scope.includes(order.vendor_id))) return errorResponse('NOT_FOUND', 'Order not found', 404);
+    if (order.payment_method !== 'CASH_AT_COUNTER') return errorResponse('CONFLICT', 'This order is not a cash order.', 409);
+    if (order.order_status !== 'payment_pending') return errorResponse('CONFLICT', 'This order was already accepted or cancelled.', 409);
+    const now = Date.now();
+    const r = await env.DB.prepare("UPDATE food_orders SET payment_status = 'paid', order_status = 'confirmed', updated_at = ? WHERE id = ? AND order_status = 'payment_pending'").bind(now, id).run();
+    if (!r.meta || r.meta.changes !== 1) return errorResponse('CONFLICT', 'This order was already accepted or cancelled.', 409);
+    if (order.checkout_id) await env.DB.prepare("UPDATE food_checkouts SET payment_status = 'paid', updated_at = ? WHERE id = ?").bind(now, order.checkout_id).run().catch(() => {});
+    return successResponse({ id, token_number: order.token_number, pickup_otp: order.pickup_otp });
+  } catch (err) {
+    console.error('Accept cash error:', err);
+    return errorResponse('SERVER_ERROR', 'Could not accept the order. Please try again.', 500);
+  }
+});
 adminRouter.get('/food/orders', fperm(['orders','pickup']), handleAdminGetFoodOrders);
 adminRouter.get('/food/orders/:id', fperm(['orders','pickup']), (req, env, ctx) => handleAdminGetFoodOrderById(req, env, ctx, req.params.id));
 adminRouter.post('/food/orders/:id/verify-pickup', fperm(['orders','pickup']), (req, env, ctx) => handleAdminVerifyFoodPickup(req, env, ctx, req.params.id));
