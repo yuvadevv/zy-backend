@@ -1167,7 +1167,9 @@ export async function handleCreateFoodOrder(request, env, context) {
       }
     } else {
       initialPaymentStatus = 'pending';
-      initialOrderStatus = 'confirmed';
+      // A visitor's cash order is only a reservation: the stall sees it, takes the cash, and accepts it. Until then there is no
+      // token/code and the kitchen does not cook it (it is cancelled automatically after 30 minutes if never accepted).
+      initialOrderStatus = (isGuest && paymentMethod === 'CASH_AT_COUNTER') ? 'payment_pending' : 'confirmed';
     }
 
     // 5b. Take the coins now (so they cannot be spent twice); they are returned if the order fails or is never paid
@@ -1368,7 +1370,7 @@ export async function handleCreateFoodOrder(request, env, context) {
       couponDiscount: couponDiscountTotal,
       orderCount: createdOrders.length,
       createdAt: now,
-      orders: createdOrders,
+      orders: (isGuest && paymentMethod === 'CASH_AT_COUNTER') ? createdOrders.map((o) => ({ ...o, pickupOtp: null, tokenNumber: null })) : createdOrders,
     };
 
     if (paymentMethod === 'CASH_AT_COUNTER' || paymentMethod === 'PAY_AT_COUNTER') {
@@ -1389,8 +1391,8 @@ export async function handleCreateFoodOrder(request, env, context) {
 
     return successResponse({
       checkout: fullCheckout,
-      order: createdOrders[0], // for backwards compatibility with single-counter readers
-      orders: createdOrders,
+      order: fullCheckout.orders[0], // for backwards compatibility with single-counter readers
+      orders: fullCheckout.orders,
       requiresPayment: paymentMethod === 'ONLINE_UPI',
       payment: paymentData,
     });
@@ -1570,6 +1572,13 @@ export async function handleGetFoodOrders(request, env, context) {
 
     let conditions = ['student_id = ?'];
     let params = [studentId];
+    // A visitor who got a new pass (re-registered or "Find my orders") still sees orders placed under their earlier passes
+    if (context.user.isGuest && context.user.phone) {
+      const mine = (await env.DB.prepare('SELECT id FROM kreya_guests WHERE phone = ? LIMIT 30').bind(context.user.phone).all()).results || [];
+      const ids = [...new Set([studentId, ...mine.map((g) => g.id)])];
+      conditions = [`student_id IN (${ids.map(() => '?').join(',')})`];
+      params = ids;
+    }
 
     if (statusFilter === 'active') {
       conditions.push("order_status IN ('confirmed', 'accepted', 'preparing')");
@@ -1589,7 +1598,9 @@ export async function handleGetFoodOrders(request, env, context) {
     `;
 
     const ordersResult = await env.DB.prepare(querySql).bind(...params).all();
-    const ordersList = ordersResult.results || [];
+    const ordersList = (ordersResult.results || []).map((o) => (o.payment_method === 'CASH_AT_COUNTER' && o.payment_status !== 'paid' && o.order_status === 'payment_pending')
+      ? { ...o, pickup_otp: null, pickup_qr_secret: null, token_number: null } // cash not collected yet: no token/code to show
+      : o);
 
     // Batch fetch items for all orders in a single database roundtrip
     let populatedOrders = [];

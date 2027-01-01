@@ -126,6 +126,19 @@ export async function listSlotOptions(db, { vendorIds = [], now = Date.now() } =
 export async function resolvePickupSelection(db, selection, { vendorIds = [], now = Date.now() } = {}) {
   await ensurePickupSlotSchema(db);
   if (!selection) return { pickupAt: null, label: null, slotId: null };
+  // KREYA fest: the student only says WHICH fest day they will collect on (no clock time)
+  if (typeof selection === 'object' && selection.type === 'day') {
+    const date = String(selection.date || '');
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return { error: 'Choose the day you will collect', status: 400 };
+    try {
+      const { getKreyaConfig } = await import('./kreya27Service.js');
+      const days = ((await getKreyaConfig(db))?.festDays || []).map((d) => d.date);
+      if (days.length && !days.includes(date)) return { error: 'Choose one of the fest days', status: 400 };
+    } catch { /* config unreadable: accept a well-formed date */ }
+    const at = Date.parse(date + 'T09:00:00+05:30');
+    const nice = new Date(at).toLocaleDateString('en-IN', { weekday: 'short', day: 'numeric', month: 'short', timeZone: 'Asia/Kolkata' });
+    return { pickupAt: at, label: 'Collect on ' + nice, slotId: null };
+  }
   const quickMatch = typeof selection === 'object' && selection.type === 'quick' ? Number(selection.minutes) : null;
   if (quickMatch != null) {
     if (!QUICK_MINUTES.includes(quickMatch)) return { error: 'Choose a valid pickup time', status: 400 };

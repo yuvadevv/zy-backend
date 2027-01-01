@@ -58,6 +58,40 @@ export async function registerGuest(env, body) {
   return { status: 201, data: { token, expiresAt: exp, guest: { id, name: v.name, phone: v.phone, college: v.college } } };
 }
 
+const squash = (v) => String(v || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+const recoverTries = new Map(); // phone -> [timestamps]; per server instance, enough to stop guessing
+
+/**
+ * "Find my orders": a visitor who lost their pass proves it is them with the mobile number they ordered with PLUS either the
+ * name they typed or the token number of one of their orders. Returns a fresh pass for their guest account.
+ */
+export async function recoverGuest(env, body) {
+  const v = cleanGuestInput({ name: 'Guest', college: 'Guest', phone: body?.phone });
+  if (v.error) return { status: 400, code: 'BAD_REQUEST', message: v.error };
+  const check = squash(body?.check);
+  if (check.length < 3) return { status: 400, code: 'BAD_REQUEST', message: 'Enter your name or one of your token numbers.' };
+  if (!guestSecret(env)) return { status: 503, code: 'SERVER_ERROR', message: 'Guest ordering is not set up yet.' };
+  const now = Date.now();
+  const tries = (recoverTries.get(v.phone) || []).filter((t) => now - t < 10 * 60 * 1000);
+  if (tries.length >= 8) return { status: 429, code: 'RATE_LIMITED', message: 'Too many tries. Please wait a few minutes.' };
+  tries.push(now); recoverTries.set(v.phone, tries);
+  await ensureGuestSchema(env.DB);
+  const guests = (await env.DB.prepare('SELECT id, name, phone, college, created_at FROM kreya_guests WHERE phone = ? ORDER BY created_at DESC LIMIT 20').bind(v.phone).all()).results || [];
+  const notFound = { status: 404, code: 'NOT_FOUND', message: 'We could not find orders with those details. Check the number and the name or token.' };
+  if (!guests.length) return notFound;
+  const ids = guests.map((g) => g.id);
+  const marks = ids.map(() => '?').join(',');
+  const orders = (await env.DB.prepare(`SELECT student_id, token_number FROM food_orders WHERE student_id IN (${marks}) AND order_status != 'payment_pending' ORDER BY created_at DESC LIMIT 50`).bind(...ids).all()).results || [];
+  const nameOk = guests.some((g) => squash(g.name) === check);
+  const tokenOk = orders.some((o) => squash(o.token_number) === check);
+  if (!nameOk && !tokenOk) return notFound;
+  if (!orders.length) return { status: 404, code: 'NOT_FOUND', message: 'No paid orders found for this number yet.' };
+  const g = guests.find((x) => x.id === orders[0].student_id) || guests[0];
+  const exp = now + PASS_DAYS * 24 * 3600 * 1000;
+  const token = `guest.${g.id}.${exp}.${await sign(env, `${g.id}.${exp}`)}`;
+  return { status: 200, data: { token, expiresAt: exp, guest: { id: g.id, name: g.name, phone: g.phone, college: g.college } } };
+}
+
 /** Check a pass. Returns the guest ({ id, name, phone, college }) or null. */
 export async function verifyGuestToken(env, db, token) {
   try {
