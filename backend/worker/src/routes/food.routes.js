@@ -16,6 +16,7 @@ import {
   handleGetFoodOrderRating,
   handleCreateFoodOrder,
   handleVerifyFoodPayment,
+  handleResumeFoodPayment,
   handleGetFoodOrders,
   handleGetFoodOrderById as handleGetStudentFoodOrderById,
   handleVerifyFoodPickup,
@@ -317,6 +318,7 @@ foodRouter.post('/orders/create', requireStudentAuth, handleCreateFoodOrder);
 foodRouter.post('/orders', requireStudentAuth, handleCreateFoodOrder); // Alias for RESTful POST /orders
 foodRouter.post('/order/create', requireStudentAuth, handleCreateFoodOrder); // Alias for singular route
 foodRouter.post('/orders/verify-payment', requireStudentAuth, handleVerifyFoodPayment);
+foodRouter.post('/orders/:id/pay', requireStudentAuth, (req, env, ctx) => handleResumeFoodPayment(req, env, ctx, req.params.id));
 foodRouter.post('/orders/:id/upi-utr', requireStudentAuth, async (req, env, ctx) => {
   try {
     const { utr, screenshotUrl } = await req.json();

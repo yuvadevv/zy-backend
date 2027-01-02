@@ -1098,7 +1098,7 @@ export async function handleCreateFoodOrder(request, env, context) {
     await ensureCoinSchema(env.DB);
     let coinsToUse = 0;
     let coinDiscountTotal = 0;
-    if (body.useCoins && !isGuest) {
+    if (body.useCoins && !isGuest && !hasFestItem) { // coins cannot be used on KREYA fest stalls
       const coinSettings = await getCoinSettings(env.DB);
       const balance = await getCoinBalance(env.DB, studentId);
       const red = computeCoinRedemption(coinSettings, balance, afterCoupon, body.coinsToUse === undefined ? Infinity : body.coinsToUse);
@@ -1412,6 +1412,58 @@ export async function handleCreateFoodOrder(request, env, context) {
  * 3. Server-side Payment Verification
  * POST /api/food/orders/verify-payment
  */
+/**
+ * Pay (or re-try paying) for an order that is still waiting for payment: POST /api/food/orders/:id/pay
+ * Online order: reuses its payment-gateway order. Cash reservation: turns it into an online payment.
+ * Returns the gateway details so the app can open Razorpay. Only ever touches the caller's own unpaid orders.
+ */
+export async function handleResumeFoodPayment(request, env, context, id) {
+  try {
+    await ensureFoodTables(env.DB);
+    const studentId = context.user?.id;
+    if (!studentId) return errorResponse('UNAUTHORIZED', 'Unauthorized', 401);
+    const order = await env.DB.prepare('SELECT * FROM food_orders WHERE (id = ? OR order_number = ?) AND student_id = ?').bind(id, id, studentId).first();
+    if (!order) return errorResponse('NOT_FOUND', 'Order not found.', 404);
+    if (order.payment_status === 'paid') return errorResponse('BAD_REQUEST', 'This order is already paid.', 400);
+    if (order.order_status !== 'payment_pending') return errorResponse('BAD_REQUEST', 'This order can no longer be paid. Please place it again.', 400);
+
+    const checkout = order.checkout_id ? await env.DB.prepare('SELECT * FROM food_checkouts WHERE id = ? AND student_id = ?').bind(order.checkout_id, studentId).first() : null;
+    const total = Number(checkout ? checkout.grand_total : order.grand_total);
+    if (!(total > 0)) return errorResponse('BAD_REQUEST', 'Nothing to pay for this order.', 400);
+
+    const foodEnv = await foodPaymentEnv(env);
+    const isDevMock = env.PAYMENT_MODE === 'mock' && env.ENVIRONMENT === 'development';
+    const isCash = (checkout ? checkout.payment_method : order.payment_method) === 'CASH_AT_COUNTER';
+    let providerOrderId = checkout ? checkout.razorpay_order_id : order.razorpay_order_id;
+    let keyId = isDevMock ? 'mock_key' : foodEnv.RAZORPAY_KEY_ID;
+
+    if (isCash || !providerOrderId) {
+      if (isDevMock) {
+        providerOrderId = `mock_food_order_${String(order.id).slice(4, 14)}_${Date.now()}`;
+      } else {
+        try {
+          const gw = await new PaymentProvider(foodEnv).createOrder(total, 'INR', `rp_${String(order.id).slice(-12)}`);
+          providerOrderId = gw.id;
+        } catch (gwErr) {
+          console.error('Razorpay order (resume) failed:', gwErr);
+          return errorResponse('SERVER_ERROR', 'Could not start the payment. Please try again.', 500);
+        }
+      }
+      const now = Date.now();
+      const stmts = [];
+      if (checkout) stmts.push(env.DB.prepare("UPDATE food_checkouts SET razorpay_order_id = ?, payment_method = 'ONLINE_UPI', updated_at = ? WHERE id = ?").bind(providerOrderId, now, checkout.id));
+      stmts.push(checkout
+        ? env.DB.prepare("UPDATE food_orders SET razorpay_order_id = ?, payment_method = 'ONLINE_UPI', updated_at = ? WHERE checkout_id = ? AND payment_status != 'paid' AND order_status = 'payment_pending'").bind(providerOrderId, now, checkout.id)
+        : env.DB.prepare("UPDATE food_orders SET razorpay_order_id = ?, payment_method = 'ONLINE_UPI', updated_at = ? WHERE id = ?").bind(providerOrderId, now, order.id));
+      await env.DB.batch(stmts);
+    }
+    return successResponse({ checkoutId: checkout?.id || null, orderId: order.id, payment: { providerOrderId, amount: total, currency: 'INR', keyId } });
+  } catch (err) {
+    console.error('Resume food payment error:', err);
+    return errorResponse('SERVER_ERROR', 'Could not start the payment. Please try again.', 500);
+  }
+}
+
 export async function handleVerifyFoodPayment(request, env, context) {
   try {
     await ensureFoodTables(env.DB);
