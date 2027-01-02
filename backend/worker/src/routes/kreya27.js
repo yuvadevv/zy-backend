@@ -7,7 +7,7 @@ import { logAdminFoodAudit, loadStudentAcademics, academicFields } from './admin
 import { ensurePickupSlotSchema } from '../services/foodPickupSlots.js';
 import {
   KREYA_SCOPE, getKreyaConfig, saveKreyaConfig, getTopSpenders, getStudentStanding, getFestTotals,
-  buildOrderFilter, attachItems, invalidateKreyaCache, evaluateAccess,
+  buildOrderFilter, attachItems, attachGuests, invalidateKreyaCache, evaluateAccess,
 } from '../services/kreya27Service.js';
 
 const noStore = { 'Cache-Control': 'no-store' };
@@ -259,7 +259,7 @@ export async function handleAdminKreyaOrders(request, env) {
           SUM(CASE WHEN o.order_status='collected' THEN 1 ELSE 0 END) AS collected,
           SUM(CASE WHEN o.order_status='cancelled' THEN 1 ELSE 0 END) AS cancelled ${base}`).bind(...params).first(),
     ]);
-    const withItems = await attachItems(env.DB, rows.results || []);
+    const withItems = await attachGuests(env.DB, await attachItems(env.DB, rows.results || []));
     const academics = await loadStudentAcademics(env.DB, withItems.map((o) => o.student_id));
     const orders = withItems.map((o) => ({ ...o, ...academicFields(academics, o.student_id) }));
     return successResponse({
@@ -283,7 +283,7 @@ export async function handleAdminKreyaExport(request, env) {
         o.payment_method, o.payment_status, o.order_status, o.subtotal, o.discount, o.grand_total, o.razorpay_payment_id, o.pickup_slot_label,
         o.created_at, o.collected_at
       FROM food_orders o JOIN food_vendors v ON v.id = o.vendor_id WHERE ${where} ORDER BY o.created_at DESC LIMIT 20000`).bind(...params).all();
-    const withItems = await attachItems(env.DB, rows.results || []);
+    const withItems = await attachGuests(env.DB, await attachItems(env.DB, rows.results || []));
     const academics = await loadStudentAcademics(env.DB, withItems.map((o) => o.student_id));
     const orders = withItems.map((o) => ({ ...o, ...academicFields(academics, o.student_id) }));
     const top = await getTopSpenders(env.DB, { limit: 50, full: true });

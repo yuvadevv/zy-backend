@@ -267,6 +267,10 @@ export function buildOrderFilter(url) {
   if (ps && ps !== 'all') { where.push('o.payment_status = ?'); params.push(ps); }
   const pm = q.get('paymentMethod');
   if (pm && pm !== 'all') { where.push('o.payment_method = ?'); params.push(pm); }
+  // who ordered: 'visitor' = QR guests (other colleges, no account), 'app' = students signed in to the app
+  const who = q.get('who');
+  if (who === 'visitor') where.push("substr(o.student_id, 1, 6) = 'guest_'");
+  else if (who === 'app') where.push("substr(COALESCE(o.student_id,''), 1, 6) != 'guest_'");
   const from = istDayStart(q.get('from'));
   if (from !== null) { where.push('o.created_at >= ?'); params.push(from); }
   const to = istDayStart(q.get('to'));
@@ -280,6 +284,20 @@ export function buildOrderFilter(url) {
     params.push(t, t, t, t, t);
   }
   return { where: where.join(' AND '), params };
+}
+
+/** Adds isVisitor + the visitor's college to each order (visitors are rows of kreya_guests, not students). */
+export async function attachGuests(db, orders) {
+  const ids = [...new Set(orders.filter((o) => String(o.student_id || '').startsWith('guest_')).map((o) => o.student_id))];
+  const info = {};
+  try {
+    for (let i = 0; i < ids.length; i += 80) {
+      const chunk = ids.slice(i, i + 80);
+      const { results } = await db.prepare(`SELECT id, college FROM kreya_guests WHERE id IN (${chunk.map(() => '?').join(',')})`).bind(...chunk).all();
+      for (const r of results || []) info[r.id] = r.college;
+    }
+  } catch { /* table not created yet: no visitors */ }
+  return orders.map((o) => String(o.student_id || '').startsWith('guest_') ? { ...o, is_visitor: 1, guest_college: info[o.student_id] || '' } : { ...o, is_visitor: 0 });
 }
 
 export async function attachItems(db, orders) {
