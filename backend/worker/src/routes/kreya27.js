@@ -5,8 +5,9 @@ import { successResponse, errorResponse } from '../utils/response.js';
 import { ensureFoodTables, invalidateFoodProductsCache } from './food.js';
 import { logAdminFoodAudit, loadStudentAcademics, academicFields } from './admin/food.js';
 import { ensurePickupSlotSchema } from '../services/foodPickupSlots.js';
+import { reconcileFoodPayments } from '../services/foodPaymentService.js';
 import {
-  KREYA_SCOPE, getKreyaConfig, saveKreyaConfig, getTopSpenders, getStudentStanding, getFestTotals,
+  KREYA_SCOPE, getKreyaConfig, saveKreyaConfig, getTopSpenders, maskDisplayName, getStudentStanding, getFestTotals,
   buildOrderFilter, attachItems, attachGuests, invalidateKreyaCache, evaluateAccess,
 } from '../services/kreya27Service.js';
 
@@ -41,7 +42,13 @@ export async function handleKreyaLeaderboard(request, env, context) {
     await ensureFoodTables(env.DB);
     const config = await getKreyaConfig(env.DB);
     if (!config.leaderboardEnabled) return successResponse({ enabled: false, top: [], totals: await getFestTotals(env.DB), me: null }, 200, noStore);
-    const [top, totals] = await Promise.all([getTopSpenders(env.DB, { limit: 10 }), getFestTotals(env.DB)]);
+    const [topFull, totals] = await Promise.all([getTopSpenders(env.DB, { limit: 10, full: true }), getFestTotals(env.DB)]);
+    // Public board: first name + initial only (never the phone or the full name), with branch and year so friends recognise each other
+    const acad = await loadStudentAcademics(env.DB, topFull.map((r) => r.studentId)).catch(() => new Map());
+    const top = topFull.filter((r) => r.spent >= 10).map((r, i) => { // tiny test orders (a ₹1 trial) do not make the public board
+      const a = acad.get(r.studentId) || {};
+      return { rank: i + 1, name: maskDisplayName(r.name), orders: r.orders, spent: r.spent, isFaculty: r.isFaculty, branch: a.branch_name || '', year: r.isFaculty ? '' : (a.year_label || '') };
+    });
     let me = null;
     const studentId = context?.user?.id;
     if (studentId) me = await getStudentStanding(env.DB, studentId).catch(() => null);
@@ -247,6 +254,7 @@ export async function handleAdminKreyaOrders(request, env) {
     const url = new URL(request.url);
     const page = Math.max(1, parseInt(url.searchParams.get('page') || '1', 10));
     const limit = Math.max(1, Math.min(100, parseInt(url.searchParams.get('limit') || '25', 10)));
+    await reconcileFoodPayments(env, { limit: 6, minGapMs: 15000 }); // payments Razorpay took but the student's phone never confirmed
     const { where, params } = buildOrderFilter(url);
     const base = `FROM food_orders o JOIN food_vendors v ON v.id = o.vendor_id WHERE ${where}`;
     const [rows, sum] = await Promise.all([

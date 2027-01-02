@@ -19,7 +19,7 @@ import { resolvePickupSelection, listSlotOptions } from '../services/foodPickupS
 import { issueCollectionTicket } from '../services/ticketService.js';
 import { isOpenNow } from '../config/foodHours.js';
 import { getCoinSettings, getCoinBalance, computeCoinRedemption, debitCoins, creditCoins, ensureCoinSchema, refundCoinsForOrder } from '../services/coinService.js';
-import { settleFoodPayment, cancelFailedPaymentForStudent, FOOD_PAYMENT_EXPIRY_MS, expireStalePendingFoodOrders, cancelFoodOrderByStudent } from '../services/foodPaymentService.js';
+import { settleFoodPayment, cancelFailedPaymentForStudent, FOOD_PAYMENT_EXPIRY_MS, expireStalePendingFoodOrders, cancelFoodOrderByStudent, reconcileFoodPayments } from '../services/foodPaymentService.js';
 
 let foodTablesInitialized = false;
 let foodTablesInitPromise = null;
@@ -591,7 +591,7 @@ export async function handleGetFoodProducts(request, env, context) {
     // a dish as sold out because of someone's abandoned payment. The daily cron alone is not frequent enough.
     if (Date.now() - lastExpirySweep > 60000) {
       lastExpirySweep = Date.now();
-      try { await expireStalePendingFoodOrders(env.DB, { limit: 50 }); invalidateFoodProductsCache(); } catch (e) { console.warn('Expiry sweep skipped:', e?.message); }
+      try { await reconcileFoodPayments(env, { limit: 4, minGapMs: 60000 }); await expireStalePendingFoodOrders(env.DB, { limit: 50 }); invalidateFoodProductsCache(); } catch (e) { console.warn('Expiry sweep skipped:', e?.message); }
     }
 
     let conditions = ['1=1'];
@@ -905,6 +905,34 @@ export async function handleListFoodCoupons(request, env) {
  * 2. Secure Order Creation (Unified Checkout + Separate Vendor Child Orders)
  * POST /api/food/orders/create
  */
+/**
+ * The answer for a repeated order request (same key). An unpaid ONLINE order must come back with its payment details and
+ * requiresPayment = true, otherwise the app believes nothing is left to pay and skips the payment.
+ */
+async function duplicateCheckoutResponse(env, checkout, orders) {
+  const unpaidOnline = checkout.payment_method === 'ONLINE_UPI' && checkout.payment_status !== 'paid' && (orders || []).some((o) => o.order_status === 'payment_pending');
+  let payment = null;
+  if (unpaidOnline && checkout.razorpay_order_id) {
+    const isDevMock = env.PAYMENT_MODE === 'mock' && env.ENVIRONMENT === 'development';
+    payment = {
+      providerOrderId: checkout.razorpay_order_id,
+      amount: Number(checkout.grand_total),
+      currency: 'INR',
+      keyId: isDevMock ? 'mock_key' : (await foodPaymentEnv(env)).RAZORPAY_KEY_ID,
+    };
+  }
+  const safe = (orders || []).map((o) => ({ ...hideUnpaidCash(o), items: o.items })); // no token/code for a cash order the stall has not accepted
+  return successResponse({
+    checkout,
+    order: safe[0] || null,
+    orders: safe,
+    isDuplicate: true,
+    requiresPayment: !!payment,
+    payment,
+    message: 'Order already exists for this idempotency session.',
+  });
+}
+
 export async function handleCreateFoodOrder(request, env, context) {
   try {
     await ensureFoodTables(env.DB);
@@ -1019,7 +1047,7 @@ export async function handleCreateFoodOrder(request, env, context) {
     }
 
     const body = await request.json();
-    const { 
+    let { 
       items, 
       paymentMethod, 
       idempotencyKey,
@@ -1055,13 +1083,12 @@ export async function handleCreateFoodOrder(request, env, context) {
           ordersWithItems.push({ ...ord, items: itms.results || [] });
         }
 
-        return successResponse({
-          checkout: existingCheckout,
-          order: ordersWithItems[0] || null,
-          orders: ordersWithItems,
-          isDuplicate: true,
-          message: 'Order already exists for this idempotency session.',
-        });
+        // Every order of that earlier attempt was cancelled (expired / never paid): do not hand back a dead order, place a fresh one
+        if (ordersWithItems.length && ordersWithItems.every((o) => o.order_status === 'cancelled')) {
+          idempotencyKey = `${cleanKey}_r${Date.now()}`;
+        } else {
+          return await duplicateCheckoutResponse(env, existingCheckout, ordersWithItems);
+        }
       }
     }
 
@@ -1174,7 +1201,7 @@ export async function handleCreateFoodOrder(request, env, context) {
     } else {
       initialPaymentStatus = 'pending';
       // A visitor's cash order is only a reservation: the stall sees it, takes the cash, and accepts it. Until then there is no
-      // token/code and the kitchen does not cook it (it is cancelled automatically after 30 minutes if never accepted).
+      // token/code and the kitchen does not cook it (it is cancelled automatically after 90 minutes if never accepted).
       initialOrderStatus = (paymentMethod === 'CASH_AT_COUNTER') ? 'payment_pending' : 'confirmed';
     }
 
@@ -1354,7 +1381,7 @@ export async function handleCreateFoodOrder(request, env, context) {
         const existing = await env.DB.prepare('SELECT * FROM food_checkouts WHERE idempotency_key = ? AND student_id = ?').bind(String(idempotencyKey).trim(), studentId).first();
         if (existing) {
           const childOrders = (await env.DB.prepare('SELECT * FROM food_orders WHERE checkout_id = ? ORDER BY created_at ASC').bind(existing.id).all()).results || [];
-          return successResponse({ checkout: existing, order: childOrders[0] || null, orders: childOrders, isDuplicate: true, message: 'Order already exists for this idempotency session.' });
+          return await duplicateCheckoutResponse(env, existing, childOrders);
         }
       }
       throw batchErr;
@@ -1657,6 +1684,7 @@ export async function handleGetFoodOrders(request, env, context) {
     await ensureFoodTables(env.DB);
     const studentId = context.user.id;
     if (!studentId) return errorResponse('UNAUTHORIZED', 'Unauthorized', 401);
+    await reconcileFoodPayments(env, { studentId }); // settle anything Razorpay already took but the phone never reported
 
     const url = new URL(request.url);
     const statusFilter = url.searchParams.get('status') || 'all';
@@ -1728,6 +1756,7 @@ export async function handleGetFoodOrders(request, env, context) {
 export async function handleGetFoodOrderById(request, env, context, id) {
   try {
     await ensureFoodTables(env.DB);
+    if (context.user?.id) await reconcileFoodPayments(env, { studentId: context.user.id, limit: 3 });
     const studentId = context.user.id;
     if (!studentId) return errorResponse('UNAUTHORIZED', 'Unauthorized', 401);
 

@@ -3,6 +3,7 @@ import { ensureFoodTables, invalidateFoodProductsCache, getItemRatingMap } from 
 import { sendUnifiedNotification } from '../../services/notificationService.js';
 import { ensurePickupSlotSchema } from '../../services/foodPickupSlots.js';
 import { getFoodVendorScope } from '../../middleware/adminAuth.js';
+import { reconcileFoodPayments, expireStalePendingFoodOrders } from '../../services/foodPaymentService.js';
 import { refundCoinsForOrder, ensureCoinSchema } from '../../services/coinService.js';
 import { ensureMoneySchema } from '../../services/foodMoneyService.js';
 import { ensureFoodCouponSchema } from '../../services/foodCouponService.js';
@@ -348,6 +349,8 @@ export function academicFields(map, studentId) {
 export async function handleAdminGetFoodOrders(request, env, context) {
   try {
     await ensureFoodTables(env.DB);
+    // The counter polls this every few seconds: settle payments Razorpay took but the phone never confirmed, and clear expired ones
+    try { await reconcileFoodPayments(env, { limit: 4, minGapMs: 20000 }); await expireStalePendingFoodOrders(env.DB, { limit: 30 }); } catch { /* never blocks the list */ }
     const url = new URL(request.url);
     const vendorId = url.searchParams.get('vendorId');
     const status = url.searchParams.get('status');
