@@ -882,7 +882,7 @@ export async function handleValidateFoodCoupon(request, env, context) {
     const { code, items } = await request.json();
     const validation = await validateAndPriceFoodMultiOrder(env.DB, items);
     if (!validation.success) return errorResponse('BAD_REQUEST', validation.error, 400);
-    const ev = await evaluateCoupon(env.DB, { code, studentId: context.user?.id, groups: validation.vendorGroups });
+    const ev = await evaluateCoupon(env.DB, { code, studentId: context.user?.id, phone: context.user?.isGuest ? context.user?.phone : undefined, groups: validation.vendorGroups });
     if (!ev.ok) return errorResponse('BAD_REQUEST', ev.error, 400);
     return successResponse({ code: ev.coupon.code, label: ev.label, discount: ev.discount, newTotal: Math.round((validation.checkoutGrandTotal - ev.discount) * 100) / 100, description: ev.coupon.description || null });
   } catch (err) {
@@ -1089,7 +1089,7 @@ export async function handleCreateFoodOrder(request, env, context) {
     let couponEval = null;
     let couponDiscountTotal = 0;
     if (body.couponCode) {
-      couponEval = await evaluateCoupon(env.DB, { code: body.couponCode, studentId, groups: vendorGroups });
+      couponEval = await evaluateCoupon(env.DB, { code: body.couponCode, studentId, phone: isGuest ? context.user.phone : undefined, groups: vendorGroups });
       if (!couponEval.ok) return errorResponse('BAD_REQUEST', couponEval.error, 400);
       couponDiscountTotal = couponEval.discount;
     }
