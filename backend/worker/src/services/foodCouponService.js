@@ -29,7 +29,7 @@ export const normCode = (c) => String(c || '').trim().toUpperCase().replace(/[^A
  * Work out the discount for a cart. `groups` = per-counter groups ({vendorId, grandTotal}) from the pricing step.
  * Returns { ok, coupon, discount, shares: {vendorId: amount} } or { ok:false, error }.
  */
-export async function evaluateCoupon(db, { code, studentId, groups, now = Date.now(), skipUsageCheck = false }) {
+export async function evaluateCoupon(db, { code, studentId, phone, groups, now = Date.now(), skipUsageCheck = false }) {
   await ensureFoodCouponSchema(db);
   const c = normCode(code);
   if (!c) return { ok: false, error: 'Enter a coupon code' };
@@ -61,7 +61,10 @@ export async function evaluateCoupon(db, { code, studentId, groups, now = Date.n
   if (base < Number(coupon.min_order || 0)) return { ok: false, error: `Add ₹${r2(coupon.min_order - base)} more to use this coupon (min order ₹${coupon.min_order})` };
 
   if (!skipUsageCheck && studentId) {
-    const used = await db.prepare('SELECT COUNT(*) AS n FROM food_coupon_redemptions WHERE coupon_id = ? AND student_id = ?').bind(coupon.id, studentId).first();
+    // A visitor (guest) gets a new pass id each time they sign up, so count by mobile number too: one person, one use.
+    const used = phone
+      ? await db.prepare('SELECT COUNT(*) AS n FROM food_coupon_redemptions WHERE coupon_id = ? AND (student_id = ? OR student_id IN (SELECT id FROM kreya_guests WHERE phone = ?))').bind(coupon.id, studentId, String(phone)).first()
+      : await db.prepare('SELECT COUNT(*) AS n FROM food_coupon_redemptions WHERE coupon_id = ? AND student_id = ?').bind(coupon.id, studentId).first();
     if ((used?.n || 0) >= (coupon.per_student_limit || 1)) return { ok: false, error: 'You have already used this coupon' };
   }
   let discount = coupon.discount_type === 'percent' ? base * Number(coupon.discount_value) / 100 : Number(coupon.discount_value);
