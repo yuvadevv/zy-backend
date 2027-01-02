@@ -519,7 +519,7 @@ export async function validateAndPriceFoodOrder(dbOrItems, rawItemsOrVendorId, r
 /**
  * Validates and prices items grouped by vendor for unified multi-counter checkout sessions.
  */
-export async function validateAndPriceFoodMultiOrder(dbOrItems, rawItemsOrNothing) {
+export async function validateAndPriceFoodMultiOrder(dbOrItems, rawItemsOrNothing, opts = {}) {
   let db = null;
   let rawItems = [];
 
@@ -583,8 +583,9 @@ export async function validateAndPriceFoodMultiOrder(dbOrItems, rawItemsOrNothin
             name: row.name,
             categoryId: row.category_id,
             dietary: row.dietary,
-            price: priceNow(row, pricingWin),
-            pricePhase: pricePhase(row, pricingWin),
+            // Cash at the stall always pays the event-day price (opts.eventDayPrices); online pays the price of the current phase
+            price: opts.eventDayPrices ? Number(row.price) : priceNow(row, pricingWin),
+            pricePhase: opts.eventDayPrices ? 'event' : pricePhase(row, pricingWin),
             stock: row.stock,
             isAvailable: row.is_available === 1,
             vendorId: row.vendor_id,
