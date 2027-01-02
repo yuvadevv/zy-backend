@@ -306,6 +306,7 @@ foodRouter.get('/pickup-slots', async (req, env) => {
 });
 foodRouter.post('/orders/preview', handlePreviewFoodOrder);
 foodRouter.post('/coupons/validate', requireStudentAuth, handleValidateFoodCoupon);
+foodRouter.post('/coupons/check', handleValidateFoodCoupon); // visitors (no sign-in yet); the order itself re-checks the coupon
 foodRouter.get('/coupons', handleListFoodCoupons);
 
 // 2. Quick pickup verification by ID
