@@ -870,6 +870,11 @@ export async function handlePreviewFoodOrder(request, env, context) {
   }
 }
 
+// A cash order nobody has accepted yet has no token or code
+const hideUnpaidCash = (o) => (o && o.payment_method === 'CASH_AT_COUNTER' && o.payment_status !== 'paid' && o.order_status === 'payment_pending')
+  ? { ...o, pickup_otp: null, pickup_qr_secret: null, token_number: null }
+  : o;
+
 /** Check a coupon code against a cart: POST /api/food/coupons/validate { code, items } */
 export async function handleValidateFoodCoupon(request, env, context) {
   try {
@@ -1020,9 +1025,10 @@ export async function handleCreateFoodOrder(request, env, context) {
       idempotencyKey,
     } = body;
 
-    // Cash at counter is no longer offered: every food order is prepaid online.
-    if (paymentMethod !== 'ONLINE_UPI') {
-      return errorResponse('BAD_REQUEST', 'Pay online (UPI) to place a food order. Cash at counter is not available.', 400);
+    // Campus food is prepaid online. Fest (KREYA'27) stalls also take cash: the order is only a reservation until the stall accepts the cash.
+    const festCashOk = paymentMethod === 'CASH_AT_COUNTER' && festOnlyCart && hasFestItem && !hasCampusItem;
+    if (paymentMethod !== 'ONLINE_UPI' && !festCashOk) {
+      return errorResponse('BAD_REQUEST', 'Pay online (UPI) to place a food order. Cash is available for KREYA fest stalls only.', 400);
     }
 
     // 1. Authoritative Student Details strictly read-only from database
@@ -1169,7 +1175,7 @@ export async function handleCreateFoodOrder(request, env, context) {
       initialPaymentStatus = 'pending';
       // A visitor's cash order is only a reservation: the stall sees it, takes the cash, and accepts it. Until then there is no
       // token/code and the kitchen does not cook it (it is cancelled automatically after 30 minutes if never accepted).
-      initialOrderStatus = (isGuest && paymentMethod === 'CASH_AT_COUNTER') ? 'payment_pending' : 'confirmed';
+      initialOrderStatus = (paymentMethod === 'CASH_AT_COUNTER') ? 'payment_pending' : 'confirmed';
     }
 
     // 5b. Take the coins now (so they cannot be spent twice); they are returned if the order fails or is never paid
@@ -1370,7 +1376,7 @@ export async function handleCreateFoodOrder(request, env, context) {
       couponDiscount: couponDiscountTotal,
       orderCount: createdOrders.length,
       createdAt: now,
-      orders: (isGuest && paymentMethod === 'CASH_AT_COUNTER') ? createdOrders.map((o) => ({ ...o, pickupOtp: null, tokenNumber: null })) : createdOrders,
+      orders: (paymentMethod === 'CASH_AT_COUNTER') ? createdOrders.map((o) => ({ ...o, pickupOtp: null, tokenNumber: null })) : createdOrders,
     };
 
     if (paymentMethod === 'CASH_AT_COUNTER' || paymentMethod === 'PAY_AT_COUNTER') {
@@ -1651,7 +1657,7 @@ export async function handleGetFoodOrderById(request, env, context, id) {
         SELECT * FROM food_order_items WHERE order_id = ?
       `).bind(order.id).all();
 
-      let childOrders = [{ ...order, items: itemsResult.results || [] }];
+      let childOrders = [{ ...hideUnpaidCash(order), items: itemsResult.results || [] }];
       let parentCheckout = null;
 
       if (order.checkout_id) {
@@ -1679,7 +1685,7 @@ export async function handleGetFoodOrderById(request, env, context, id) {
           }
 
           childOrders = sibList.map((sib) => ({
-            ...sib,
+            ...hideUnpaidCash(sib),
             items: sibItemsByOrderId[sib.id] || [],
           }));
         }
@@ -1687,7 +1693,7 @@ export async function handleGetFoodOrderById(request, env, context, id) {
 
       return successResponse({
         order: {
-          ...order,
+          ...hideUnpaidCash(order),
           items: itemsResult.results || [],
         },
         checkout: parentCheckout,
@@ -1722,7 +1728,7 @@ export async function handleGetFoodOrderById(request, env, context, id) {
         }
 
         ordersWithItems = ordList.map((ord) => ({
-          ...ord,
+          ...hideUnpaidCash(ord),
           items: itmsByOrderId[ord.id] || [],
         }));
       }
@@ -1773,7 +1779,7 @@ export async function handleGetFoodCheckoutById(request, env, context, id) {
     return successResponse({
       checkout: {
         ...checkout,
-        orders: ordersWithItems,
+        orders: ordersWithItems.map((o) => ({ ...hideUnpaidCash(o), items: o.items })),
       }
     });
   } catch (err) {
