@@ -57,7 +57,7 @@ export async function getItemRatingMap(db) {
 let menuSortColumnReady = false;
 /** food_menu_items.sort_order = the owner's chosen display position (1 = first). NULL = not pinned. */
 import { isKreyaLocked } from '../services/kreya27Service.js';
-import { ensurePreorderColumn, getPricingWindow, priceInfo, priceNow, parsePreorderPrice } from '../services/foodPricingService.js';
+import { ensurePreorderColumn, getPricingWindow, priceInfo, priceNow, pricePhase, parsePreorderPrice } from '../services/foodPricingService.js';
 import { ensureComboColumn, attachComboInfo, findUnservableCombo, parseComboItems } from '../services/foodComboService.js';
 export async function ensureMenuSortColumn(db) {
   if (menuSortColumnReady) return;
@@ -849,7 +849,7 @@ export async function handlePreviewFoodOrder(request, env, context) {
     const body = await request.json();
     const { items, vendorId } = body;
 
-    const validation = await validateAndPriceFoodMultiOrder(env.DB, items);
+    const validation = await validateAndPriceFoodMultiOrder(env.DB, items, { eventDayPrices: body.paymentMethod === 'CASH_AT_COUNTER' });
     if (!validation.success) {
       return errorResponse('BAD_REQUEST', validation.error, 400);
     }
@@ -879,8 +879,8 @@ const hideUnpaidCash = (o) => (o && o.payment_method === 'CASH_AT_COUNTER' && o.
 export async function handleValidateFoodCoupon(request, env, context) {
   try {
     await ensureFoodTables(env.DB);
-    const { code, items } = await request.json();
-    const validation = await validateAndPriceFoodMultiOrder(env.DB, items);
+    const { code, items, paymentMethod: couponPayMethod } = await request.json();
+    const validation = await validateAndPriceFoodMultiOrder(env.DB, items, { eventDayPrices: couponPayMethod === 'CASH_AT_COUNTER' });
     if (!validation.success) return errorResponse('BAD_REQUEST', validation.error, 400);
     const ev = await evaluateCoupon(env.DB, { code, studentId: context.user?.id, phone: context.user?.isGuest ? context.user?.phone : undefined, groups: validation.vendorGroups });
     if (!ev.ok) return errorResponse('BAD_REQUEST', ev.error, 400);
@@ -1065,8 +1065,8 @@ export async function handleCreateFoodOrder(request, env, context) {
       }
     }
 
-    // 3. Multi-Counter Pricing & Validation
-    const validation = await validateAndPriceFoodMultiOrder(env.DB, items);
+    // 3. Multi-Counter Pricing & Validation (cash at the stall = event-day prices)
+    const validation = await validateAndPriceFoodMultiOrder(env.DB, items, { eventDayPrices: paymentMethod === 'CASH_AT_COUNTER' });
     if (!validation.success) {
       return errorResponse('BAD_REQUEST', validation.error, 400);
     }
@@ -1428,12 +1428,45 @@ export async function handleResumeFoodPayment(request, env, context, id) {
     if (order.order_status !== 'payment_pending') return errorResponse('BAD_REQUEST', 'This order can no longer be paid. Please place it again.', 400);
 
     const checkout = order.checkout_id ? await env.DB.prepare('SELECT * FROM food_checkouts WHERE id = ? AND student_id = ?').bind(order.checkout_id, studentId).first() : null;
-    const total = Number(checkout ? checkout.grand_total : order.grand_total);
+    let total = Number(checkout ? checkout.grand_total : order.grand_total);
     if (!(total > 0)) return errorResponse('BAD_REQUEST', 'Nothing to pay for this order.', 400);
 
     const foodEnv = await foodPaymentEnv(env);
     const isDevMock = env.PAYMENT_MODE === 'mock' && env.ENVIRONMENT === 'development';
     const isCash = (checkout ? checkout.payment_method : order.payment_method) === 'CASH_AT_COUNTER';
+    // A cash reservation was priced at the event-day price. Paying online instead gets the price of the current phase
+    // (the pre-order price until the event-day starts), so the bill is lowered by the difference before the payment starts.
+    if (isCash) {
+      await ensurePreorderColumn(env.DB);
+      const win = await getPricingWindow(env.DB);
+      const sibs = checkout
+        ? (await env.DB.prepare("SELECT id, subtotal, grand_total FROM food_orders WHERE checkout_id = ? AND payment_status != 'paid' AND order_status = 'payment_pending'").bind(checkout.id).all()).results || []
+        : [order];
+      let totalDiff = 0;
+      const stmts = [];
+      for (const o of sibs) {
+        const its = (await env.DB.prepare('SELECT id, product_id, quantity, unit_price FROM food_order_items WHERE order_id = ?').bind(o.id).all()).results || [];
+        let newSub = 0;
+        for (const it of its) {
+          const m = await env.DB.prepare('SELECT price, preorder_price FROM food_menu_items WHERE id = ?').bind(it.product_id).first();
+          const unit = m ? priceNow(m, win) : Number(it.unit_price);
+          const phase = m ? pricePhase(m, win) : 'event';
+          newSub += unit * it.quantity;
+          stmts.push(env.DB.prepare('UPDATE food_order_items SET unit_price = ?, item_total = ?, price_phase = ? WHERE id = ?').bind(unit, Math.round(unit * it.quantity * 100) / 100, phase, it.id));
+        }
+        newSub = Math.round(newSub * 100) / 100;
+        const diff = Math.round((Number(o.subtotal) - newSub) * 100) / 100;
+        if (diff > 0) {
+          totalDiff += diff;
+          stmts.push(env.DB.prepare('UPDATE food_orders SET subtotal = ?, grand_total = ROUND(MAX(1, grand_total - ?), 2), updated_at = ? WHERE id = ?').bind(newSub, diff, Date.now(), o.id));
+        }
+      }
+      if (totalDiff > 0) {
+        if (checkout) stmts.push(env.DB.prepare('UPDATE food_checkouts SET subtotal = ROUND(subtotal - ?, 2), grand_total = ROUND(MAX(1, grand_total - ?), 2), updated_at = ? WHERE id = ?').bind(totalDiff, totalDiff, Date.now(), checkout.id));
+        await env.DB.batch(stmts);
+        total = Math.round(Math.max(1, total - totalDiff) * 100) / 100;
+      }
+    }
     let providerOrderId = checkout ? checkout.razorpay_order_id : order.razorpay_order_id;
     let keyId = isDevMock ? 'mock_key' : foodEnv.RAZORPAY_KEY_ID;
 
