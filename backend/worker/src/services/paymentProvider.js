@@ -153,6 +153,17 @@ export class PaymentProvider {
     };
   }
 
+  /** Payments Razorpay holds for one gateway order (used to settle orders whose browser never reported the payment). */
+  async fetchOrderPayments(orderId) {
+    const keyId = this.env.RAZORPAY_KEY_ID;
+    const keySecret = this.env.RAZORPAY_KEY_SECRET;
+    if (!keyId || !keySecret) throw new Error('Razorpay credentials not configured');
+    const res = await fetch(`https://api.razorpay.com/v1/orders/${encodeURIComponent(orderId)}/payments`, { headers: { Authorization: `Basic ${btoa(`${keyId}:${keySecret}`)}` } });
+    if (!res.ok) throw new Error(`Razorpay lookup failed (${res.status})`);
+    const data = await res.json();
+    return Array.isArray(data?.items) ? data.items : [];
+  }
+
   async verifySignature(orderId, paymentId, signature) {
     const keySecret = this.env.RAZORPAY_KEY_SECRET;
     if (!keySecret) {

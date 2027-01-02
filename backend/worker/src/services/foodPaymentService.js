@@ -10,8 +10,10 @@
  */
 import { refundCoinsForOrder, reclaimCoinsForOrder } from './coinService.js';
 import { processOrderReferralQualification } from './referralService.js';
+import { PaymentProvider, foodPaymentEnv } from './paymentProvider.js';
 
 export const FOOD_PAYMENT_EXPIRY_MS = 30 * 60 * 1000; // unpaid online orders expire after 30 minutes
+export const FOOD_CASH_EXPIRY_MS = 90 * 60 * 1000; // a cash reservation waits longer: fest queues are long and the student walks to the stall
 
 /** Best-effort stock reservation: takes what is available, never goes below 0. Returns true if fully reserved. */
 async function reserveStock(db, items, now) {
@@ -95,6 +97,46 @@ export async function settleFoodPayment(db, target, paymentId, actor = 'payment_
   return { orders: fresh.results || [], alreadyPaid: false };
 }
 
+/**
+ * Safety net for payments the browser never reported (app closed after the UPI app, no webhook set up, flaky network).
+ * For unpaid online orders (still pending, or just expired) asks Razorpay whether the gateway order was actually paid,
+ * and settles it when a captured payment covers the full amount. Never throws; returns how many checkouts it settled.
+ */
+let lastGlobalReconcile = 0;
+export async function reconcileFoodPayments(env, { studentId = null, limit = 6, minGapMs = 0 } = {}) {
+  let settled = 0;
+  if (minGapMs && Date.now() - lastGlobalReconcile < minGapMs) return 0; // menu/admin views call this often: once a minute is enough
+  if (minGapMs) lastGlobalReconcile = Date.now();
+  try {
+    const db = env.DB;
+    const since = Date.now() - 48 * 3600 * 1000;
+    const rows = (await db.prepare(`
+      SELECT id, checkout_id, razorpay_order_id, grand_total FROM food_orders
+      WHERE payment_method = 'ONLINE_UPI' AND payment_status IN ('pending','failed') AND razorpay_order_id IS NOT NULL AND razorpay_order_id != ''
+        AND order_status IN ('payment_pending','cancelled') AND created_at > ? ${studentId ? 'AND student_id = ?' : ''}
+      ORDER BY created_at DESC LIMIT 40
+    `).bind(...(studentId ? [since, studentId] : [since])).all()).results || [];
+    const groups = new Map();
+    for (const r of rows) { if (!groups.has(r.razorpay_order_id)) groups.set(r.razorpay_order_id, r); }
+    if (!groups.size) return 0;
+    const provider = new PaymentProvider(await foodPaymentEnv(env));
+    for (const [gwOrderId, r] of [...groups].slice(0, limit)) {
+      try {
+        const pays = await provider.fetchOrderPayments(gwOrderId);
+        const ok = pays.find((p) => p.status === 'captured');
+        if (!ok) continue;
+        const expected = r.checkout_id
+          ? Number((await db.prepare('SELECT grand_total FROM food_checkouts WHERE id = ?').bind(r.checkout_id).first())?.grand_total)
+          : Number(r.grand_total);
+        if (!(expected > 0) || Number(ok.amount) < Math.round(expected * 100)) continue; // partial / different amount: leave it for a person
+        const res = await settleFoodPayment(db, r.checkout_id ? { checkoutId: r.checkout_id } : { orderId: r.id }, ok.id, 'gateway_reconcile');
+        if (!res.alreadyPaid) settled++;
+      } catch (e) { console.warn('Payment reconcile skipped for', gwOrderId, e?.message); }
+    }
+  } catch (e) { console.warn('Payment reconcile failed:', e?.message); }
+  return settled;
+}
+
 /** Cancel unpaid orders of ONE student for a given gateway order id and restore stock. */
 export async function cancelFailedPaymentForStudent(db, studentId, providerOrderId) {
   const now = Date.now();
@@ -128,8 +170,9 @@ async function restoreStock(db, orderId, now) {
 export async function expireStalePendingFoodOrders(db, { limit = 50 } = {}) {
   const now = Date.now();
   const stale = await db.prepare(`
-    SELECT id FROM food_orders WHERE order_status = 'payment_pending' AND created_at < ? LIMIT ?
-  `).bind(now - FOOD_PAYMENT_EXPIRY_MS, limit).all();
+    SELECT id FROM food_orders WHERE order_status = 'payment_pending'
+      AND created_at < CASE WHEN payment_method = 'CASH_AT_COUNTER' THEN ? ELSE ? END LIMIT ?
+  `).bind(now - FOOD_CASH_EXPIRY_MS, now - FOOD_PAYMENT_EXPIRY_MS, limit).all();
   let expired = 0;
   for (const o of stale.results || []) {
     const claim = await db.prepare(`
@@ -138,7 +181,7 @@ export async function expireStalePendingFoodOrders(db, { limit = 50 } = {}) {
     `).bind(now, now, o.id).run();
     if (!claim.meta || claim.meta.changes !== 1) continue; // someone else paid / expired it
     await restoreStock(db, o.id, now);
-    await historyStmt(db, o.id, 'payment_pending', 'cancelled', 'expiry_job', 'Payment not completed within 30 minutes', now).run().catch(() => {});
+    await historyStmt(db, o.id, 'payment_pending', 'cancelled', 'expiry_job', 'Payment not completed in time', now).run().catch(() => {});
     await refundCoinsForOrder(db, o.id);
     expired++;
   }
